@@ -1,10 +1,14 @@
-# Compilation Maker • Windows x64 preview
+# Compilation Maker • 0.2 • Windows x64 preview
 
 Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
 
 ## Review
 
-Drop files or a folder into the window. Folder scanning includes subfolders. Use Space to pause, click the filmstrip to seek, or drag either green handle. Press A and B to mark a range, then Enter to add it and advance. Shift+Enter stays on the same video and starts a fresh range at the last B. S skips, P goes back. Left and Right seek five seconds, Shift reduces that to one second. Comma and period step by a nominal frame using the reported frame rate. Variable-rate material and decoder seeking can differ from exact frame boundaries. F toggles fullscreen. Keys changes shortcuts.
+Use the green button three times at the same spot. Click to set A, click again to set B and click once more to add the range and advance. Skip Clip skips a source without adding it, or jumps to the next range during queue playback.
+
+Click the waveform under the thumbnails to seek to a sound peak. The waveform shows relative amplitude of the first audio track, generated locally in the background. Audio lets you pick an output device. No output means there is no detected playback device. No audio track means the source has no detected audio.
+
+Drop files or a folder into the window. Folder scanning includes subfolders. Use Space to pause, click the filmstrip to seek, or drag either green handle. Press A and B to mark a range, then Enter to add it and advance. Shift+Enter stays on the same video and starts a fresh range at the last B. S skips, P goes back. Ctrl+Left or Right seeks five seconds. Shift+Left or Right seeks one second. Left and Right alone pause playback and step by a nominal frame using the reported frame rate. Variable-rate material and decoder seeking can differ from exact frame boundaries. F toggles fullscreen. Keys changes shortcuts.
 
 Double-click a queue entry to play it. Edit and Update clip change a range. Drag entries to reorder. Ctrl+Z and Ctrl+Shift+Z undo and redo queue edits. Preview all plays the source ranges in sequence. Esc returns to review. Preview can pause briefly between files and does not simulate export effects.
 
