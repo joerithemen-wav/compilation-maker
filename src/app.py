@@ -1,7 +1,8 @@
 import os, sys, json, logging, logging.handlers, hashlib, random, threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from engine import ROOT, Export, Cancelled, run, tool
+import subprocess
+from engine import FLAGS, ROOT, Export, Cancelled, run, tool
 
 DATA = ROOT / "data"
 CACHE = DATA / "thumbs"
@@ -52,7 +53,12 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QMenu,
 )
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaMetaData
+from PySide6.QtMultimedia import (
+    QMediaDevices,
+    QMediaPlayer,
+    QAudioOutput,
+    QMediaMetaData,
+)
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
 FORMATS = {
@@ -138,6 +144,7 @@ def scan(paths):
 
 class Events(QObject):
     imported = Signal(int, list)
+    peaks = Signal(int, bytes)
     thumb = Signal(str, int, bytes)
     progress = Signal(int, str)
     finished = Signal(str)
@@ -187,11 +194,79 @@ def thumbnail(events, path, ms, valid):
         logging.warning("Thumbnail failed %s at %s", path, ms, exc_info=True)
 
 
+def waveform(path, duration, generation, events, valid):
+    """Stream mono samples into fixed-size peak bins, never retain a full track."""
+    if not valid():
+        return
+    try:
+        key = hashlib.sha256(
+            f"{path}:{Path(path).stat().st_mtime_ns}:{duration}:wave1".encode()
+        ).hexdigest()
+        cache = CACHE / (key + ".peaks")
+        if cache.exists() and cache.stat().st_size == 1600:
+            events.peaks.emit(generation, cache.read_bytes())
+            return
+        cmd = [
+            tool("ffmpeg"),
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            path,
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-af",
+            "aresample=8000:async=1:first_pts=0",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "u8",
+            "pipe:1",
+        ]
+        result = bytearray(1600)
+        block = max(1, duration * 8 / 1600)
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=FLAGS
+        ) as proc:
+            try:
+                for i in range(1600):
+                    if not valid():
+                        return
+                    samples = proc.stdout.read(
+                        round((i + 1) * block) - round(i * block)
+                    )
+                    if not samples:
+                        break
+                    result[i] = max(max(samples) - 128, 128 - min(samples))
+                    if i % 160 == 159:
+                        events.peaks.emit(generation, bytes(result))
+                if i == 0 and not samples:
+                    events.peaks.emit(generation, b"")
+                    return
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        if valid():
+            cache.write_bytes(result)
+            events.peaks.emit(generation, bytes(result))
+    except Exception:
+        logging.exception("Waveform %s", path)
+        if valid():
+            events.peaks.emit(generation, b"")
+
+
 class Strip(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.o = owner
-        self.setFixedHeight(86)
+        self.setFixedHeight(130)
+        self.wave = b""
+        self.message = ""
         self.pics = {}
         self.drag = None
 
@@ -217,7 +292,17 @@ class Strip(QWidget):
             p.fillRect(left, 0, 18, 18, c)
             p.setPen(Qt.black)
             p.drawText(left + 4, 14, t)
-        p.fillRect(pos, 18, 2, 64, QColor("white"))
+        if self.wave:
+            for x in range(w):
+                lo = x * len(self.wave) // w
+                hi = max(lo + 1, (x + 1) * len(self.wave) // w)
+                amp = int(22 * (max(self.wave[lo:hi]) / 128) ** 0.65)
+                p.setPen(QColor("#69e6bf" if a <= x <= b else "#54666a"))
+                p.drawLine(x, 104 - amp, x, 104 + amp)
+        else:
+            p.setPen(QColor("#aab7bf"))
+            p.drawText(10, 109, self.message)
+        p.fillRect(pos, 18, 2, 110, QColor("white"))
         p.end()
 
     def mousePressEvent(self, e):
@@ -225,11 +310,15 @@ class Strip(QWidget):
         x = e.position().x()
         scale = self.width() / max(o.duration, 1)
         self.drag = (
-            "a"
-            if abs(x - o.a * scale) < 10
-            else "b"
-            if abs(x - o.b * scale) < 10
-            else "seek"
+            "seek"
+            if e.position().y() > 79
+            else (
+                "a"
+                if abs(x - o.a * scale) < 10
+                else "b"
+                if abs(x - o.b * scale) < 10
+                else "seek"
+            )
         )
         self.mouseMoveEvent(e)
 
@@ -253,6 +342,8 @@ class Window(QWidget):
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.events = Events()
+        self.events.peaks.connect(self.draw_wave)
+        self.wave_pool = ThreadPoolExecutor(1)
         self.events.imported.connect(self.imported)
         self.events.thumb.connect(self.picture)
         self.events.progress.connect(self.progress)
@@ -267,6 +358,10 @@ class Window(QWidget):
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.video = QVideoWidget()
+        self.devices = QMediaDevices(self)
+        self.devices.audioOutputsChanged.connect(self.route_audio)
+        self.sound = button("Audio", self.choose_audio)
+        self.route_audio()
         self.player.setAudioOutput(self.audio)
         self.player.setVideoOutput(self.video)
         self.video.setMinimumSize(360, 190)
@@ -290,11 +385,16 @@ class Window(QWidget):
         vol.setRange(0, 100)
         vol.setFixedWidth(92)
         vol.valueChanged.connect(lambda x: self.audio.setVolume(x / 100))
-        vol.setValue(70)
+        vol.setValue(100)
+        vol.setFocusPolicy(Qt.NoFocus)
+        self.speed.setFocusPolicy(Qt.NoFocus)
         self.play = button("Play", self.toggle)
         self.player.playbackStateChanged.connect(
             lambda *_: self.play.setText("Pause" if self.player.isPlaying() else "Play")
         )
+        self.quick = button("1   Set A", self.quick_click, True)
+        self.quick.setFixedWidth(156)
+        self.skip_button = button("Skip Clip  (S)", self.skip_clip)
         self.apply = button("Update clip", self.update_clip, True)
         self.back = button("Return to review", self.resume)
         base = QVBoxLayout(self)
@@ -327,7 +427,7 @@ class Window(QWidget):
             self.speed,
             self.loop,
             None,
-            QLabel("Volume"),
+            self.sound,
             vol,
             button("Full", self.full),
         )
@@ -336,13 +436,14 @@ class Window(QWidget):
         row(
             left,
             button("Previous", lambda: self.advance(-1)),
-            button("Skip", lambda: self.advance(1)),
             None,
             button("Set A", lambda: self.mark("a")),
             button("Set B", lambda: self.mark("b")),
             self.apply,
             button("Add Segment", lambda: self.add(False)),
-            button("Add & Next", lambda: self.add(True), True),
+            button("Add & Next", lambda: self.add(True)),
+            self.skip_button,
+            self.quick,
         )
         self.panel = QWidget()
         self.panel.setFixedWidth(310)
@@ -380,23 +481,29 @@ class Window(QWidget):
             "End": ("B", lambda: self.mark("b")),
             "Add & next": ("Return", lambda: self.add(True)),
             "Add": ("Shift+Return", lambda: self.add(False)),
-            "Skip": ("S", lambda: self.advance(1)),
+            "Skip": ("S", self.skip_clip),
             "Previous": ("P", lambda: self.advance(-1)),
             "Undo": ("Ctrl+Z", lambda: self.history(False)),
             "Redo": ("Ctrl+Shift+Z", lambda: self.history(True)),
             "Fullscreen": ("F", self.full),
-            "Back": ("Left", lambda: self.seek(-5000)),
-            "Forward": ("Right", lambda: self.seek(5000)),
+            "Back": ("Ctrl+Left", lambda: self.seek(-5000)),
+            "Forward": ("Ctrl+Right", lambda: self.seek(5000)),
             "Fine back": ("Shift+Left", lambda: self.seek(-1000)),
             "Fine forward": ("Shift+Right", lambda: self.seek(1000)),
-            "Previous frame": (",", lambda: self.frame(-1)),
-            "Next frame": (".", lambda: self.frame(1)),
+            "Previous frame": ("Left", lambda: self.frame(-1)),
+            "Next frame": ("Right", lambda: self.frame(1)),
             "Return to review": ("Esc", self.escape),
             "Open": ("Ctrl+O", self.open_dialog),
             "Save": ("Ctrl+S", self.save_as),
             "Import": ("Ctrl+I", self.files),
             "Export": ("Ctrl+E", self.export_dialog),
         }
+        keys = self.cfg.get("keys", {})
+        if [
+            keys.get(n) for n in ("Back", "Forward", "Previous frame", "Next frame")
+        ] == ["Left", "Right", ",", "."]:
+            for n in ("Back", "Forward", "Previous frame", "Next frame"):
+                keys[n] = self.actions[n][0]
         self.bind()
         self.reset()
         if AUTO.exists():
@@ -407,6 +514,68 @@ class Window(QWidget):
         self.boundary_timer = QTimer(self)
         self.boundary_timer.timeout.connect(self.check_bounds)
         self.boundary_timer.start(15)
+
+    def route_audio(self):
+        default = QMediaDevices.defaultAudioOutput()
+        dev = next(
+            (
+                x
+                for x in QMediaDevices.audioOutputs()
+                if bytes(x.id()).hex() == self.cfg.get("output")
+            ),
+            default,
+        )
+        self.audio.setDevice(dev)
+        self.audio.setMuted(False)
+        self.sound.setText("Audio" if not dev.isNull() else "No output")
+        self.sound.setToolTip(dev.description() or "No audio device detected")
+        logging.info("Audio output %s", dev.description())
+
+    def choose_audio(self):
+        menu = QMenu(self)
+        choices = {}
+        for name, uid in [("Windows default", "")] + [
+            (x.description(), bytes(x.id()).hex()) for x in QMediaDevices.audioOutputs()
+        ]:
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(self.cfg.get("output", "") == uid)
+            choices[action] = uid
+        choice = menu.exec(self.sound.mapToGlobal(self.sound.rect().bottomLeft()))
+        if choice in choices:
+            self.cfg["output"] = choices[choice]
+            save(CONFIG, self.cfg)
+            self.route_audio()
+
+    def draw_wave(self, generation, peaks):
+        if self.generation == generation:
+            self.strip.wave = peaks
+            self.strip.message = "" if peaks else "Waveform unavailable"
+            self.strip.update()
+
+    def quick_click(self):
+        if self.mode != "review" or not self.duration:
+            return
+        if self.phase == 2:
+            self.add(True)
+        else:
+            self.mark("a" if self.phase == 0 else "b")
+
+    def phase_to(self, n):
+        self.phase = n
+        self.quick.setText(["1   Set A", "2   Set B", "3   Add & Next"][n])
+
+    def skip_clip(self):
+        if self.mode == "preview":
+            if self.selected + 1 < len(self.clips):
+                self.last = max(self.last, self.selected + 1)
+                self.show_clip(self.selected + 1, "preview")
+            else:
+                self.resume()
+        elif self.mode == "edit":
+            self.resume()
+        else:
+            self.advance(1)
 
     def check_bounds(self):
         if (
@@ -490,6 +659,10 @@ class Window(QWidget):
         self.player.setSource(QUrl())
         self.back.hide()
         self.apply.hide()
+        self.phase_to(0)
+        self.quick.setVisible(self.mode == "review")
+        self.strip.wave = b""
+        self.strip.message = ""
         self.strip.pics.clear()
         self.strip.update()
         self.redraw()
@@ -600,9 +773,14 @@ class Window(QWidget):
         self.pending = None
         self.duration = self.a = self.b = 0
         self.times = []
+        self.phase_to(0)
+        self.quick.setVisible(self.mode == "review")
+        self.strip.wave = b""
+        self.strip.message = ""
         self.strip.pics.clear()
         self.strip.update()
         self.mode = mode
+        self.quick.setVisible(mode == "review")
         self.path = path
         self.heading()
         self.back.setVisible(mode != "review")
@@ -636,10 +814,28 @@ class Window(QWidget):
         self.b = min(b or self.duration, self.duration)
         self.player.setPosition(min(pos, self.duration))
         self.status.setText(
-            "A / B   Mark      Enter   Add & Next      Shift+Enter   Add      S   Skip      , / .   Frame"
+            "A / B   Mark      Enter   Add & Next      Shift+Enter   Add      S   Skip Clip      ← / →   Frame"
         )
         self.times = [int(i * self.duration / 12) for i in range(12)]
         gen = self.generation
+        if self.player.audioTracks():
+            self.player.setActiveAudioTrack(0)
+            self.strip.message = "Reading audio…"
+            self.wave_pool.submit(
+                waveform,
+                self.path,
+                self.duration,
+                gen,
+                self.events,
+                lambda: self.generation == gen,
+            )
+        else:
+            self.strip.message = "No audio track"
+        logging.info(
+            "Audio tracks %s, selected %s",
+            len(self.player.audioTracks()),
+            self.player.activeAudioTrack(),
+        )
         for t in self.times:
             self.pool.submit(
                 thumbnail, self.events, self.path, t, lambda: self.generation == gen
@@ -714,7 +910,10 @@ class Window(QWidget):
     def frame(self, step):
         self.player.pause()
         fps = self.player.metaData().value(QMediaMetaData.VideoFrameRate) or 30
-        self.seek(round(step * 1000 / fps))
+        current = round(self.player.position() * fps / 1000)
+        self.player.setPosition(
+            max(0, min(self.duration, round((current + step) * 1000 / fps)))
+        )
 
     def seek(self, ms):
         self.player.setPosition(max(0, min(self.duration, self.player.position() + ms)))
@@ -735,6 +934,7 @@ class Window(QWidget):
         else:
             self.status.setText("B must be after A")
             return
+        self.phase_to(1 if key == "a" else 2)
         self.tick()
 
     def advance(self, step):
@@ -746,6 +946,7 @@ class Window(QWidget):
             return
         if self.index + step >= len(self.fileset):
             self.player.pause()
+            self.phase_to(0)
             self.done = True
             self.status.setText("Review complete. Preview or export your compilation.")
             self.autosave()
@@ -781,6 +982,7 @@ class Window(QWidget):
         if next_video:
             self.advance(1)
         else:
+            self.phase_to(0)
             self.a = min(self.b, self.duration - 1)
             self.b = self.duration
             self.tick()
@@ -1087,7 +1289,7 @@ class Window(QWidget):
         self.generation += 1
         self.epoch += 1
         self.player.stop()
-        for executor in (self.pool, self.scanner):
+        for executor in (self.pool, self.scanner, self.wave_pool):
             executor.shutdown(wait=False, cancel_futures=True)
         e.accept()
 
