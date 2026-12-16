@@ -2,7 +2,7 @@ import os, sys, json, logging, logging.handlers, hashlib, random, threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
-from engine import FLAGS, ROOT, Export, Cancelled, run, tool
+from engine import probe, FLAGS, ROOT, Export, Cancelled, run, tool
 
 DATA = ROOT / "data"
 CACHE = DATA / "thumbs"
@@ -223,6 +223,15 @@ def find_motion(path, start, valid):
     return -1
 
 
+class Clip(list):
+    def __init__(self, values, anchor=None):
+        super().__init__(values)
+        self.anchor = anchor
+
+    def copy(self):
+        return Clip(self, self.anchor)
+
+
 class Events(QObject):
     motion = Signal(int, int)
     imported = Signal(int, list)
@@ -420,7 +429,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.4.1")
+        self.setWindowTitle("Compilation Maker 0.5")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.events = Events()
@@ -496,7 +505,8 @@ class Window(QWidget):
             button("New", self.new),
             button("Open", self.open_dialog),
             button("Recent", self.recent),
-            button("Save", self.save_as),
+            button("Save", self.quick_save),
+            button("Save As", self.save_as),
             button("Keys", self.keys),
             button("+ Files", self.files),
             button("+ Folder", self.folder),
@@ -572,6 +582,7 @@ class Window(QWidget):
         )
         right.addWidget(self.queue, 1)
         right.addWidget(self.total)
+        right.addWidget(button("Bulk edit A/B", self.bulk_dialog))
         row(
             right,
             button("Edit", self.edit),
@@ -607,7 +618,8 @@ class Window(QWidget):
             "Next frame": ("Right", lambda: self.frame(1)),
             "Return to review": ("Esc", self.escape),
             "Open": ("Ctrl+O", self.open_dialog),
-            "Save": ("Ctrl+S", self.save_as),
+            "Save": ("Ctrl+S", self.quick_save),
+            "Save As": ("Ctrl+Shift+S", self.save_as),
             "Import": ("Ctrl+I", self.files),
             "Export": ("Ctrl+E", self.export_dialog),
         }
@@ -774,6 +786,9 @@ class Window(QWidget):
         self.epoch += 1
         self.cancel_motion()
         self.generation += 1
+        self.project_path = None
+        self.lengths = {}
+        self.current_anchor = None
         self.fileset = []
         self.index = 0
         self.clips = []
@@ -901,6 +916,7 @@ class Window(QWidget):
     def load(self, path, mode, state):
         self.cancel_motion()
         self.generation += 1
+        self.current_anchor = None
         self.pending = None
         self.duration = self.a = self.b = 0
         self.times = []
@@ -939,6 +955,7 @@ class Window(QWidget):
         ):
             return
         self.duration = self.player.duration()
+        self.lengths[self.path] = self.duration
         pos, a, b = self.pending
         self.pending = None
         self.a = min(a, self.duration - 1)
@@ -1141,7 +1158,9 @@ class Window(QWidget):
         else:
             self.status.setText("B must be after A")
             return
+        self.current_anchor = None
         if auto:
+            self.current_anchor = ("center" if self.center.isChecked() else "start", t)
             length = round(self.seconds.value() * 1000)
             if self.center.isChecked():
                 self.a = max(0, min(t - length // 2, self.duration - length))
@@ -1187,7 +1206,8 @@ class Window(QWidget):
         if not self.duration or self.mode != "review" or not self.a < self.b:
             return
         self.checkpoint()
-        self.clips.append([self.path, self.a, self.b])
+        self.clips.append(Clip([self.path, self.a, self.b], self.current_anchor))
+        self.current_anchor = None
         self.append_item(self.clips[-1])
         self.summary()
         self.queue.setCurrentRow(len(self.clips) - 1)
@@ -1203,7 +1223,12 @@ class Window(QWidget):
     def append_item(self, clip):
         path, a, b = clip
         label = self.fontMetrics().elidedText(Path(path).name, Qt.ElideMiddle, 163)
-        item = QListWidgetItem(label + "\n" + stamp(b - a))
+        item = QListWidgetItem(
+            label
+            + "\n"
+            + ("Auto   " if getattr(clip, "anchor", None) else "")
+            + stamp(b - a)
+        )
         item.setToolTip(path + "\n" + stamp(a) + "  →  " + stamp(b))
         item.setSizeHint(QSize(250, 56))
         self.queue.addItem(item)
@@ -1246,6 +1271,104 @@ class Window(QWidget):
     def duplicate(self):
         self.modify(lambda i: self.clips.insert(i, self.clips[i].copy()))
 
+    def bulk_dialog(self):
+        if not self.clips:
+            return self.status.setText("Add clips first")
+        if self.mode == "edit":
+            return self.status.setText("Update the clip or return to review first.")
+        self.player.pause()
+        count = sum(bool(getattr(c, "anchor", None)) for c in self.clips)
+        d = QDialog(self)
+        d.setWindowTitle("Bulk edit A/B")
+        f = QFormLayout(d)
+        scope = combo([f"Auto A/B only ({count})", f"All clips ({len(self.clips)})"])
+        operation = combo(["Set duration", "Extend by", "Shorten by"])
+        seconds = QDoubleSpinBox()
+        seconds.setRange(0.1, 3600)
+        seconds.setDecimals(1)
+        seconds.setValue(self.seconds.value())
+        seconds.setSuffix(" s")
+        f.addRow("Apply to", scope)
+        f.addRow("Action", operation)
+        f.addRow("Time", seconds)
+        f.addRow(
+            QLabel(
+                "All clips includes manual selections and older projects.\nCentered clips keep their anchor. Others keep A.\nCtrl+Z undoes the entire change."
+            )
+        )
+        if confirm(d, f):
+            self.bulk(
+                scope.currentIndex() == 1,
+                operation.currentIndex(),
+                round(seconds.value() * 1000),
+            )
+
+    def bulk(self, include_all, op, ms):
+        updated = self.clips.copy()
+        changed = skipped = 0
+        unknown = list(
+            dict.fromkeys(
+                c[0]
+                for c in self.clips
+                if (include_all or getattr(c, "anchor", None))
+                and c[0] not in self.lengths
+            )
+        )
+        if unknown:
+            progress = QProgressDialog(
+                "Checking source lengths…", "Cancel", 0, len(unknown), self
+            )
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+            try:
+                for i, path in enumerate(unknown):
+                    progress.setValue(i)
+                    future = self.pool.submit(probe, path)
+                    while not future.done():
+                        QApplication.processEvents()
+                        if progress.wasCanceled():
+                            return
+                        threading.Event().wait(0.02)
+                    try:
+                        self.lengths[path] = round(future.result()[2] * 1000)
+                    except Exception:
+                        logging.warning("Cannot check %s", path)
+                    if progress.wasCanceled():
+                        return
+            finally:
+                progress.close()
+        for i, c in enumerate(self.clips):
+            path, a, b = c
+            anchor = getattr(c, "anchor", None)
+            if not include_all and not anchor:
+                continue
+            end = self.lengths.get(path, 0)
+            size = [ms, b - a + ms, b - a - ms][op]
+            if size <= 0 or end <= a or not Path(path).is_file():
+                skipped += 1
+                continue
+            start = (
+                max(0, min(anchor[1] - size // 2, end - size))
+                if anchor and anchor[0] == "center"
+                else a
+            )
+            stop = min(end, start + size)
+            if (start, stop) != (a, b):
+                updated[i] = Clip([path, start, stop], anchor)
+                changed += 1
+        if changed:
+            if self.mode == "preview":
+                self.resume()
+            self.checkpoint()
+            self.clips = updated
+            self.redraw(self.queue.currentRow())
+            self.autosave()
+        self.status.setText(
+            f"{changed} clips changed, {skipped} skipped. Ctrl+Z to undo."
+            if changed
+            else f"No clips changed. {skipped} skipped. Check scope and duration."
+        )
+
     def shuffle(self):
         self.modify(
             lambda _: self.clips.__setitem__(slice(None), smart_order(self.clips))
@@ -1285,13 +1408,20 @@ class Window(QWidget):
             files=self.fileset,
             index=self.index,
             clips=self.clips,
+            anchors=[getattr(c, "anchor", None) for c in self.clips],
             states=self.states,
             done=self.done,
         )
 
     def autosave(self):
         try:
-            save(AUTO, self.project())
+            save(
+                AUTO,
+                dict(
+                    self.project(),
+                    saved_path=str(self.project_path) if self.project_path else None,
+                ),
+            )
         except OSError as e:
             self.status.setText("Recovery save failed: " + str(e))
 
@@ -1310,6 +1440,21 @@ class Window(QWidget):
         else:
             menu.exec(self.cursor().pos())
 
+    def quick_save(self):
+        if self.project_path is None:
+            return self.save_as()
+        self.write_project(self.project_path)
+
+    def write_project(self, p):
+        try:
+            save(p, self.project())
+            self.project_path = p
+            self.status.setText("Saved " + p.name)
+            self.track(p)
+            self.autosave()
+        except OSError as e:
+            self.warn(str(e))
+
     def save_as(self):
         path = QFileDialog.getSaveFileName(
             self, "Save project", "Compilation.cmaker", "Project (*.cmaker)"
@@ -1318,11 +1463,7 @@ class Window(QWidget):
             p = Path(path)
             if p.suffix.lower() != ".cmaker":
                 return self.warn("Use a .cmaker filename.")
-            try:
-                save(p, self.project())
-                self.track(p)
-            except OSError as e:
-                self.warn(str(e))
+            self.write_project(p)
 
     def open_dialog(self):
         p = QFileDialog.getOpenFileName(self, "Open project", "", "Project (*.cmaker)")[
@@ -1367,7 +1508,26 @@ class Window(QWidget):
                     or a >= b
                 ):
                     raise ValueError("Invalid markers")
+            anchors = obj.get("anchors", [None] * len(clips))
+            if len(anchors) != len(clips):
+                raise ValueError("Invalid Auto A/B data")
+            for anchor in anchors:
+                if anchor is not None and (
+                    len(anchor) != 2
+                    or anchor[0] not in ("center", "start")
+                    or type(anchor[1]) != int
+                    or anchor[1] < 0
+                ):
+                    raise ValueError("Invalid anchor")
+            clips = [Clip(c, anchor) for c, anchor in zip(clips, anchors)]
             self.reset()
+            target = Path(obj.get("saved_path") or "") if p == AUTO else p
+            if (
+                target.is_absolute()
+                and target.suffix.lower() == ".cmaker"
+                and target.is_file()
+            ):
+                self.project_path = target
             self.fileset = files
             self.index = i
             self.states = states
@@ -1399,7 +1559,11 @@ class Window(QWidget):
         self.fileset[self.fileset.index(old)] = new
         if old in self.states:
             self.states[new] = self.states.pop(old)
-        self.clips = [[new if p == old else p, a, b] for p, a, b in self.clips]
+        self.clips = [
+            Clip([new, c[1], c[2]], getattr(c, "anchor", None)) if c[0] == old else c
+            for c in self.clips
+        ]
+        self.lengths.pop(old, None)
         self.undo.clear()
         self.redo.clear()
         self.redraw()
@@ -1436,7 +1600,13 @@ class Window(QWidget):
             f.addRow(checks[k])
         checks["gpu"].setChecked(True)
         transition = combo(
-            ["Hard cut", "Crossfade", "Fade through black", "Wipe left", "Slide left"]
+            [
+                "None (hard cut)",
+                "Crossfade",
+                "Fade through black",
+                "Wipe left",
+                "Slide left",
+            ]
         )
         length = combo(["0.1", "0.25", "0.5", "1"], 1)
         length.setEnabled(False)
