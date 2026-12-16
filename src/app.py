@@ -420,7 +420,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.4")
+        self.setWindowTitle("Compilation Maker 0.4.1")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.events = Events()
@@ -1039,6 +1039,13 @@ class Window(QWidget):
             self.player.play()
 
     def eventFilter(self, obj, event):
+        if (
+            obj is self.video
+            and event.type() == QEvent.MouseButtonRelease
+            and event.button() == Qt.LeftButton
+        ):
+            self.toggle()
+            return True
         if event.type() == QEvent.Wheel and self.duration:
             self.scroll_delta += event.angleDelta().y()
             steps = int(self.scroll_delta / 120)
