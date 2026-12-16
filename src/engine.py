@@ -232,7 +232,7 @@ class Export:
         w = h * 16 // 9
         sizes = [max(1, round((b - a) * fps / 1000)) for _, a, b in self.clips]
         overlaps = [
-            min(int(0.25 * fps), a // 3, b // 3) if o["cross"] else 0
+            min(int(o.get("overlap", 0.25) * fps), a // 3, b // 3) if o["cross"] else 0
             for a, b in zip(sizes, sizes[1:])
         ] + [0]
         total = (sum(sizes) - sum(overlaps)) / fps
@@ -285,7 +285,7 @@ class Export:
                 source(i + 1, 0, after, 1)
                 filters.extend(
                     [
-                        f"[v0][v1]xfade=duration={after / fps}:offset={length - after / fps},format=yuv420p[v]",
+                        f"[v0][v1]xfade=transition={o.get('transition', 'fade')}:duration={after / fps}:offset={length - after / fps},format=yuv420p[v]",
                         f"[a0][a1]acrossfade=ns={round(after / fps * 48000)}[a]",
                     ]
                 )
