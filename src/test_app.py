@@ -90,6 +90,17 @@ class Tests(unittest.TestCase):
         QTest.mouseClick(w.skip_button, app.Qt.LeftButton)
         self.assertEqual(w.index, 1)
         self.assertEqual(len(w.clips), 1)
+        self.assertTrue(wait(lambda: w.duration > 0))
+        w.player.pause()
+        w.auto_ab.setChecked(True)
+        w.seconds.setValue(1)
+        w.player.setPosition(300)
+        w.quick.click()
+        self.assertEqual((w.a, w.b, w.phase), (300, 1300, 2))
+        w.seconds.setValue(5)
+        w.quick.click()
+        self.assertEqual(w.b, w.duration)
+        w.auto_ab.setChecked(False)
         w.duplicate()
         w.preview(True)
         self.assertTrue(wait(lambda: w.duration > 0))
@@ -149,12 +160,18 @@ class Tests(unittest.TestCase):
         v.close()
 
     def test_mixed(self):
-        for cross in [False, True]:
-            target = self.dir / ("cross.mkv" if cross else "cuts.mp4")
+        for effect in ["", "fade", "fadeblack", "wipeleft", "slideleft"]:
+            cross = bool(effect)
+            target = self.dir / (effect + ".mkv" if cross else "cuts.mp4")
             job = Export(
                 self.clips,
                 target,
-                dict(self.opts, cross=cross, codec="hevc" if cross else "h264"),
+                dict(
+                    self.opts,
+                    transition=effect,
+                    cross=cross,
+                    codec="hevc" if cross else "h264",
+                ),
                 lambda *_: None,
             )
             job.export()
