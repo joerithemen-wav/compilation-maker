@@ -22,6 +22,7 @@ if os.name == "nt":
     os.environ["QT_MEDIA_BACKEND"] = "ffmpeg"
 from PySide6.QtCore import (
     Qt,
+    QEvent,
     QTimer,
     QUrl,
     QObject,
@@ -143,7 +144,87 @@ def scan(paths):
     return out
 
 
+def smart_order(clips):
+    import heapq
+
+    groups = {}
+    for clip in clips:
+        groups.setdefault(clip[0], []).append(clip)
+    heap = []
+    for path, group in groups.items():
+        random.shuffle(group)
+        heapq.heappush(heap, (-len(group), random.random(), path))
+    result = []
+    previous = None
+    while heap:
+        remaining, _, path = heapq.heappop(heap)
+        result.append(groups[path].pop())
+        if previous:
+            heapq.heappush(heap, previous)
+        previous = (remaining + 1, random.random(), path) if remaining < -1 else None
+    if previous:
+        result.extend(groups[previous[2]])
+    return result
+
+
+def next_peak(samples, duration, position):
+    if not samples or not duration:
+        return None
+    step = duration / len(samples)
+    threshold = max(3, max(samples) * 0.60)
+    start = max(1, int((position + 300) / step) + 1)
+    for i in range(start, len(samples) - 1):
+        if (
+            samples[i] >= threshold
+            and samples[i] >= samples[i - 1]
+            and samples[i] > samples[i + 1]
+        ):
+            return round(i * step)
+    return None
+
+
+def find_motion(path, start, valid):
+    cmd = [
+        tool("ffmpeg"),
+        "-nostdin",
+        "-v",
+        "error",
+        "-ss",
+        str(start / 1000),
+        "-protocol_whitelist",
+        "file",
+        "-threads",
+        "2",
+        "-i",
+        path,
+        "-an",
+        "-vf",
+        "fps=4,scale=48:27,format=gray",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=FLAGS
+    ) as proc:
+        try:
+            prev = proc.stdout.read(1296)
+            while valid():
+                frame = proc.stdout.read(1296)
+                if len(frame) != 1296:
+                    break
+                start += 250
+                if sum(abs(a - b) for a, b in zip(frame, prev)) > 1296 * 5:
+                    return start
+                prev = frame
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return -1
+
+
 class Events(QObject):
+    motion = Signal(int, int)
     imported = Signal(int, list)
     peaks = Signal(int, bytes)
     thumb = Signal(str, int, bytes)
@@ -339,7 +420,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.3")
+        self.setWindowTitle("Compilation Maker 0.4")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.events = Events()
@@ -358,6 +439,9 @@ class Window(QWidget):
         self.shortcuts = []
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
+        self.scan_id = 0
+        self.scanning = False
+        self.events.motion.connect(self.motion_ready)
         self.video = QVideoWidget()
         self.devices = QMediaDevices(self)
         self.devices.audioOutputsChanged.connect(self.route_audio)
@@ -371,6 +455,9 @@ class Window(QWidget):
         self.clock = QLabel()
         self.total = QLabel()
         self.strip = Strip(self)
+        self.strip.installEventFilter(self)
+        self.video.installEventFilter(self)
+        self.scroll_delta = 0
         self.queue = QListWidget()
         self.queue.setFocusPolicy(Qt.NoFocus)
         self.queue.setIconSize(QSize(76, 44))
@@ -444,7 +531,21 @@ class Window(QWidget):
         self.seconds.setFocusPolicy(Qt.ClickFocus)
         self.auto_ab.toggled.connect(self.auto_changed)
         self.seconds.valueChanged.connect(self.auto_changed)
-        row(left, self.clock, None, self.auto_ab, self.seconds)
+        left.addWidget(self.clock)
+        self.center = QCheckBox("Center")
+        self.center.setChecked(self.cfg.get("center", False))
+        self.center.setEnabled(self.auto_ab.isChecked())
+        self.center.toggled.connect(self.auto_changed)
+        self.motion_button = button("Next Motion", self.motion_jump)
+        row(
+            left,
+            button("Next Peak", self.peak_jump),
+            self.motion_button,
+            None,
+            self.auto_ab,
+            self.seconds,
+            self.center,
+        )
         row(
             left,
             button("Previous", lambda: self.advance(-1)),
@@ -479,7 +580,7 @@ class Window(QWidget):
         )
         row(
             right,
-            button("Shuffle", self.shuffle),
+            button("Smart Shuffle", self.shuffle),
             button("Preview all", lambda: self.preview(True)),
         )
         right.addWidget(button("Export compilation", self.export_dialog, True))
@@ -566,7 +667,12 @@ class Window(QWidget):
             self.strip.update()
 
     def auto_changed(self, *_):
-        self.cfg.update(auto_ab=self.auto_ab.isChecked(), seconds=self.seconds.value())
+        self.center.setEnabled(self.auto_ab.isChecked())
+        self.cfg.update(
+            center=self.center.isChecked(),
+            auto_ab=self.auto_ab.isChecked(),
+            seconds=self.seconds.value(),
+        )
         save(CONFIG, self.cfg)
         self.phase_to(0)
         self.quick.setFocus()
@@ -666,6 +772,7 @@ class Window(QWidget):
 
     def reset(self):
         self.epoch += 1
+        self.cancel_motion()
         self.generation += 1
         self.fileset = []
         self.index = 0
@@ -792,6 +899,7 @@ class Window(QWidget):
             self.load(path, "review", self.states.get(path, [0, 0, None]))
 
     def load(self, path, mode, state):
+        self.cancel_motion()
         self.generation += 1
         self.pending = None
         self.duration = self.a = self.b = 0
@@ -930,6 +1038,69 @@ class Window(QWidget):
                 self.player.setPosition(self.a)
             self.player.play()
 
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and self.duration:
+            self.scroll_delta += event.angleDelta().y()
+            steps = int(self.scroll_delta / 120)
+            self.scroll_delta -= steps * 120
+            if steps:
+                self.frame(steps)
+            return True
+        return super().eventFilter(obj, event)
+
+    def peak_jump(self):
+        if not self.duration:
+            return
+        target = next_peak(self.strip.wave, self.duration, self.player.position())
+        if target is None:
+            self.status.setText(self.strip.message or "No further audio peak detected")
+            return
+        self.player.pause()
+        self.player.setPosition(target)
+        self.status.setText("Audio peak   " + stamp(target))
+
+    def cancel_motion(self):
+        self.scan_id += 1
+        self.scanning = False
+        self.motion_button.setText("Next Motion")
+
+    def motion_jump(self):
+        if self.scanning:
+            self.cancel_motion()
+            self.status.setText("Scan cancelled")
+            return
+        if not self.duration:
+            return
+        self.player.pause()
+        self.scanning = True
+        self.motion_button.setText("Cancel scan")
+        self.status.setText("Scanning for movement…")
+        token, path, start = self.scan_id, self.path, self.player.position()
+
+        def work():
+            try:
+                target = find_motion(path, start, lambda: self.scan_id == token)
+            except Exception:
+                logging.exception("Motion scan")
+                target = -2
+            if self.scan_id == token:
+                self.events.motion.emit(token, target)
+
+        self.scanner.submit(work)
+
+    def motion_ready(self, token, target):
+        if token != self.scan_id:
+            return
+        self.cancel_motion()
+        if target < 0:
+            self.status.setText(
+                "No further movement detected" if target == -1 else "Motion scan failed"
+            )
+            return
+        self.player.pause()
+        self.player.setPosition(min(self.duration, target))
+        self.status.setText("Movement   " + stamp(target))
+
     def frame(self, step):
         self.player.pause()
         fps = self.player.metaData().value(QMediaMetaData.VideoFrameRate) or 30
@@ -964,7 +1135,10 @@ class Window(QWidget):
             self.status.setText("B must be after A")
             return
         if auto:
-            self.b = min(self.duration, t + round(self.seconds.value() * 1000))
+            length = round(self.seconds.value() * 1000)
+            if self.center.isChecked():
+                self.a = max(0, min(t - length // 2, self.duration - length))
+            self.b = min(self.duration, self.a + length)
         self.phase_to(1 if key == "a" and not auto else 2)
         self.tick()
 
@@ -1066,7 +1240,9 @@ class Window(QWidget):
         self.modify(lambda i: self.clips.insert(i, self.clips[i].copy()))
 
     def shuffle(self):
-        self.modify(lambda _: random.shuffle(self.clips))
+        self.modify(
+            lambda _: self.clips.__setitem__(slice(None), smart_order(self.clips))
+        )
 
     def show_clip(self, i, mode):
         self.remember()
@@ -1331,6 +1507,7 @@ class Window(QWidget):
             e.ignore()
             return
         self.autosave()
+        self.cancel_motion()
         self.generation += 1
         self.epoch += 1
         self.player.stop()
