@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSlider,
+    QDoubleSpinBox,
     QComboBox,
     QCheckBox,
     QFileDialog,
@@ -338,7 +339,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker")
+        self.setWindowTitle("Compilation Maker 0.3")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.events = Events()
@@ -432,7 +433,18 @@ class Window(QWidget):
             button("Full", self.full),
         )
         left.addWidget(self.strip)
-        left.addWidget(self.clock)
+        self.auto_ab = QCheckBox("Auto A/B")
+        self.auto_ab.setChecked(self.cfg.get("auto_ab", False))
+        self.seconds = QDoubleSpinBox()
+        self.seconds.setRange(0.1, 3600)
+        self.seconds.setDecimals(1)
+        self.seconds.setSuffix(" s")
+        self.seconds.setValue(self.cfg.get("seconds", 5))
+        self.seconds.setKeyboardTracking(False)
+        self.seconds.setFocusPolicy(Qt.ClickFocus)
+        self.auto_ab.toggled.connect(self.auto_changed)
+        self.seconds.valueChanged.connect(self.auto_changed)
+        row(left, self.clock, None, self.auto_ab, self.seconds)
         row(
             left,
             button("Previous", lambda: self.advance(-1)),
@@ -553,6 +565,12 @@ class Window(QWidget):
             self.strip.message = "" if peaks else "Waveform unavailable"
             self.strip.update()
 
+    def auto_changed(self, *_):
+        self.cfg.update(auto_ab=self.auto_ab.isChecked(), seconds=self.seconds.value())
+        save(CONFIG, self.cfg)
+        self.phase_to(0)
+        self.quick.setFocus()
+
     def quick_click(self):
         if self.mode != "review" or not self.duration:
             return
@@ -563,7 +581,12 @@ class Window(QWidget):
 
     def phase_to(self, n):
         self.phase = n
-        self.quick.setText(["1   Set A", "2   Set B", "3   Add & Next"][n])
+        if self.auto_ab.isChecked():
+            self.quick.setText(
+                [f"Set {self.seconds.value():g}s clip", "Set B", "Add & Next"][n]
+            )
+        else:
+            self.quick.setText(["1   Set A", "2   Set B", "3   Add & Next"][n])
 
     def skip_clip(self):
         if self.mode == "preview":
@@ -921,6 +944,12 @@ class Window(QWidget):
     def mark(self, key, t=None):
         if not self.duration or self.mode == "preview":
             return
+        auto = (
+            t is None
+            and key == "a"
+            and self.auto_ab.isChecked()
+            and self.mode == "review"
+        )
         if t is None:
             t = self.player.position()
         if key == "a":
@@ -934,7 +963,9 @@ class Window(QWidget):
         else:
             self.status.setText("B must be after A")
             return
-        self.phase_to(1 if key == "a" else 2)
+        if auto:
+            self.b = min(self.duration, t + round(self.seconds.value() * 1000))
+        self.phase_to(1 if key == "a" and not auto else 2)
         self.tick()
 
     def advance(self, step):
@@ -1217,12 +1248,21 @@ class Window(QWidget):
             ("gpu", "Use NVIDIA NVENC if available"),
             ("normalize", "Normalize audio"),
             ("fade", "Short audio fades"),
-            ("cross", "Crossfade up to 250 ms"),
         ]:
             checks[k] = QCheckBox(label)
             f.addRow(checks[k])
         checks["gpu"].setChecked(True)
-        checks["cross"].toggled.connect(checks["fade"].setDisabled)
+        transition = combo(
+            ["Hard cut", "Crossfade", "Fade through black", "Wipe left", "Slide left"]
+        )
+        length = combo(["0.1", "0.25", "0.5", "1"], 1)
+        length.setEnabled(False)
+        transition.currentIndexChanged.connect(lambda i: length.setEnabled(i > 0))
+        transition.currentIndexChanged.connect(
+            lambda i: checks["fade"].setDisabled(i > 0)
+        )
+        f.addRow("Transition", transition)
+        f.addRow("Duration (s)", length)
         if not confirm(d, f):
             return
         suffix = "." + ext.currentText()
@@ -1239,6 +1279,11 @@ class Window(QWidget):
         if Path(path).exists():
             return self.warn("Select a new filename. Existing files are protected.")
         options = dict(
+            cross=transition.currentIndex() > 0,
+            transition=["fade", "fade", "fadeblack", "wipeleft", "slideleft"][
+                transition.currentIndex()
+            ],
+            overlap=float(length.currentText()),
             preset=preset.currentText(),
             height=int(height.currentText()),
             fps=int(fps.currentText()),
