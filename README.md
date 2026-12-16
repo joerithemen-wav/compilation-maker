@@ -1,4 +1,4 @@
-# Compilation Maker • 0.4 • Windows x64 preview
+# Compilation Maker • 0.5 • Windows x64 preview
 
 Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
 
@@ -19,6 +19,8 @@ Drop files or a folder into the window. Folder scanning includes subfolders. Use
 Double-click a queue entry to play it. Edit and Update clip change a range. Drag entries to reorder. Ctrl+Z and Ctrl+Shift+Z undo and redo queue edits. Preview all plays the source ranges in sequence. Esc returns to review. Preview can pause briefly between files and does not simulate export effects.
 
 ## Projects and privacy
+ 
+Ctrl+S asks for a filename once and then saves the project directly. Ctrl+Shift+S saves a new copy. Bulk edit A/B sets, extends or shortens queued ranges. Auto A/B only protects manual clips. Projects saved before 0.5 lack this information, so choose All clips to include them. Centered clips retain their anchor. Ranges stop at the source boundary and nonpositive durations are skipped. Ctrl+Z reverses the batch. Manual marker edits remove the Auto label. Export defaults to None (hard cut) with no inserted frames.
 
 Save creates a .cmaker project containing absolute paths and times. Recovery automatically reopens the most recent session from data/recovery.json. Save before starting or opening another project. Relink source locates missing media one at a time. Use only one instance per extracted folder. The data folder holds recovery data, recent paths, debug.log and cached stills. Close the app before clearing this folder. Save a separate project first. Do not share the data folder with others.
 
