@@ -63,6 +63,14 @@ class Tests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_smart(self):
+        clips = [[k, i, i + 1] for i, k in enumerate("AAABBCC")]
+        result = app.smart_order(clips)
+        self.assertEqual(sorted(clips), sorted(result))
+        self.assertTrue(all(a[0] != b[0] for a, b in zip(result, result[1:])))
+        self.assertEqual(app.next_peak(bytes([0, 2, 70, 2, 0]), 5000, 0), 2000)
+        self.assertGreater(app.find_motion(self.a, 0, lambda: True), 0)
+
     def test_quick(self):
         app.AUTO.unlink(missing_ok=True)
         w = app.Window()
@@ -97,6 +105,29 @@ class Tests(unittest.TestCase):
         w.player.setPosition(300)
         w.quick.click()
         self.assertEqual((w.a, w.b, w.phase), (300, 1300, 2))
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtCore import QPointF, QPoint, Qt
+
+        w.player.setPosition(1000)
+        qt.sendEvent(
+            w.video,
+            QWheelEvent(
+                QPointF(),
+                QPointF(),
+                QPoint(),
+                QPoint(0, 120),
+                Qt.NoButton,
+                Qt.NoModifier,
+                Qt.ScrollUpdate,
+                False,
+            ),
+        )
+        self.assertEqual(w.player.position(), 1033)
+        w.center.setChecked(True)
+        w.player.setPosition(1200)
+        w.quick.click()
+        self.assertEqual((w.a, w.b), (700, 1700))
+        w.center.setChecked(False)
         w.seconds.setValue(5)
         w.quick.click()
         self.assertEqual(w.b, w.duration)
