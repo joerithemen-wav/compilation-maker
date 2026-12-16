@@ -1,0 +1,34 @@
+# Compilation Maker • Windows x64 preview
+
+Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
+
+## Review
+
+Drop files or a folder into the window. Folder scanning includes subfolders. Use Space to pause, click the filmstrip to seek, or drag either green handle. Press A and B to mark a range, then Enter to add it and advance. Shift+Enter stays on the same video and starts a fresh range at the last B. S skips, P goes back. Left and Right seek five seconds, Shift reduces that to one second. Comma and period step by a nominal frame using the reported frame rate. Variable-rate material and decoder seeking can differ from exact frame boundaries. F toggles fullscreen. Keys changes shortcuts.
+
+Double-click a queue entry to play it. Edit and Update clip change a range. Drag entries to reorder. Ctrl+Z and Ctrl+Shift+Z undo and redo queue edits. Preview all plays the source ranges in sequence. Esc returns to review. Preview can pause briefly between files and does not simulate export effects.
+
+## Projects and privacy
+
+Save creates a .cmaker project containing absolute paths and times. Recovery automatically reopens the most recent session from data/recovery.json. Save before starting or opening another project. Relink source locates missing media one at a time. Use only one instance per extracted folder. The data folder holds recovery data, recent paths, debug.log and cached stills. Close the app before clearing this folder. Save a separate project first. Do not share the data folder with others.
+
+## Export
+
+Choose a new output filename. Existing files are protected. Balanced, 1080p and 30 fps are the defaults. The output is 16:9 with padding for other aspect ratios, stereo AAC and H.264 or H.265. Missing audio becomes silence. NVIDIA encoding retries on CPU if encoding fails. Fast attempts stream copy on matching whole clips with compatible AAC and no effects. Trimmed ranges use re-encoding and are rounded to the output frame grid. Audio fades and short crossfades are optional. Crossfades shorten the final duration. Normalization uses a single pass per input range. Allow free disk space for temporary encoded video, uncompressed stereo audio and the final output. Cancellation cleans up temporary output after the active process stops. A running source probe may take up to 20 seconds to finish.
+
+## Components and source
+
+The launcher starts the bundled CPython 3.12.10 interpreter. The desktop UI uses native Qt 6.8.3 widgets through PySide6, with Qt Multimedia's FFmpeg backend for playback. Qt chooses available decode acceleration. The standalone FFmpeg and FFprobe processes handle export, probing and stills. Only a thumbnail of the next source is prefetched.
+
+Application source and tests are in src. The GitHub workflow in .github/workflows/windows.yml documents assembly from upstream packages. Python is covered by runtime/LICENSE.txt. FFmpeg tools are from Gyan's 9.1 essentials build under GPLv3 (LICENSE). Qt, PySide6, Shiboken and Qt's separate dynamically loaded FFmpeg libraries retain their upstream licensing. See the included GPL and LGPL texts. Components may be replaced for modification and debugging.
+
+* https://www.python.org/downloads/release/python-31210/
+* https://download.qt.io/archive/qt/6.8/6.8.3/single/
+* https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.8.3-src/
+* https://www.gyan.dev/ffmpeg/builds/
+* https://ffmpeg.org/releases/
+* https://github.com/joerithemen-wav/compilation-maker
+
+## Validation
+
+Linux offscreen tests use synthetic sources, including 350 hard links, rapid navigation, marker shortcuts, undo/redo, editing, reload, missing and corrupt files, export cancellation, CPU fallback, mixed orientations and frame rates, silent clips, crossfades, copy mode and 60-clip output. Duration comparisons do not verify lip sync or long 4K sessions. No successful Windows test is asserted here.
