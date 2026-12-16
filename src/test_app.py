@@ -1,0 +1,181 @@
+import os, tempfile, time, subprocess, threading, unittest
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+import app
+from engine import Export, Cancelled, probe, tool
+from PySide6.QtTest import QTest
+
+qt = app.QApplication([])
+
+
+def wait(predicate):
+    for _ in range(250):
+        qt.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = d = Path(cls.tmp.name)
+        app.AUTO = d / "auto.json"
+        app.CACHE = d
+        app.CONFIG = d / "prefs.json"
+        cls.a = str(d / "one é.mp4")
+        cls.b = str(d / "two.mkv")
+        for path, size, fps, audio in [
+            (cls.a, "320x180", 25, True),
+            (cls.b, "180x240", 30, False),
+        ]:
+            subprocess.check_call(
+                [
+                    tool("ffmpeg"),
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"testsrc2=size={size}:rate={fps}:duration=3",
+                    *(["-f", "lavfi", "-i", "sine=duration=3"] if audio else []),
+                    "-c:v",
+                    "libx264",
+                    path,
+                ]
+            )
+        cls.clips = [[cls.a, 400, 2000], [cls.b, 100, 2100]]
+        cls.opts = dict(
+            height=180,
+            fps=30,
+            codec="h264",
+            preset="Balanced",
+            gpu=True,
+            fade=True,
+            normalize=True,
+            cross=False,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_review(self):
+        app.AUTO.unlink(missing_ok=True)
+        w = app.Window()
+        w.show()
+        for i in range(350):
+            os.link(self.a, self.dir / f"{i}.mp4")
+        w.import_paths([str(self.dir)])
+        self.assertTrue(wait(lambda: w.duration > 0))
+        self.assertGreaterEqual(len(w.fileset), 352)
+        for i in range(24):
+            w.advance(1)
+        self.assertTrue(wait(lambda: w.duration > 0))
+        w.player.pause()
+        w.player.setPosition(400)
+        QTest.keyClick(w, app.Qt.Key_A)
+        w.player.setPosition(1600)
+        QTest.keyClick(w, app.Qt.Key_B)
+        self.assertEqual((w.a, w.b), (400, 1600))
+        QTest.keyClick(w, app.Qt.Key_Return, app.Qt.ShiftModifier)
+        w.mark("a", 1800)
+        w.mark("b", 2400)
+        w.add(True)
+        self.assertEqual(len(w.clips), 2)
+        self.assertEqual(w.index, 25)
+        self.assertEqual(w.clips[0][0], w.clips[1][0])
+        w.history(False)
+        w.history(True)
+        w.duplicate()
+        w.remove()
+        w.advance(-1)
+        self.assertTrue(wait(lambda: w.duration > 0))
+        w.player.pause()
+        w.player.setPosition(1900)
+        w.close()
+        v = app.Window()
+        self.assertTrue(wait(lambda: v.duration > 0))
+        v.player.pause()
+        self.assertEqual(v.index, 24)
+        self.assertEqual((v.a, v.b), (1800, 2400))
+        self.assertLess(abs(v.player.position() - 1900), 180)
+        self.assertEqual(v.clips, w.clips)
+        v.frame(1)
+        v.edit()
+        self.assertTrue(wait(lambda: v.duration > 0))
+        v.mark("b", 1300)
+        v.update_clip()
+        self.assertEqual(v.clips[0][2], 1300)
+        v.load(str(self.dir / "missing.mp4"), "review", [0, 0, None])
+        self.assertIn("Missing", v.status.text())
+        v.close()
+
+    def test_mixed(self):
+        for cross in [False, True]:
+            target = self.dir / ("cross.mkv" if cross else "cuts.mp4")
+            job = Export(
+                self.clips,
+                target,
+                dict(self.opts, cross=cross, codec="hevc" if cross else "h264"),
+                lambda *_: None,
+            )
+            job.export()
+            v, a, d = probe(str(target))
+            self.assertLess(abs(d - (3.367 if cross else 3.6)), 0.08)
+            self.assertEqual(v["height"], 180)
+            self.assertEqual(a["sample_rate"], "48000")
+            self.assertEqual(v["codec_name"], job.o["codec"])
+            if not cross:
+                self.assertLess(abs(float(a["duration"]) - float(v["duration"])), 0.05)
+
+    def test_cancel(self):
+        target = self.dir / "cancel.mp4"
+        j = Export(self.clips * 10, target, dict(self.opts, gpu=False), lambda *_: None)
+        t = threading.Timer(0.25, j.cancel)
+        t.start()
+        with self.assertRaises(Cancelled):
+            j.export()
+        self.assertFalse(target.exists())
+        t.join()
+
+    def test_errors(self):
+        bad = self.dir / "bad.mp4"
+        bad.write_bytes(b"bad")
+        for f in [str(bad), str(self.dir / "absent.mp4")]:
+            with self.assertRaises(ValueError):
+                probe(f)
+        with self.assertRaises(ValueError):
+            Export(self.clips, self.a, self.opts, lambda *_: None).export()
+
+    def test_copy(self):
+        target = self.dir / "fast.mp4"
+        j = Export(
+            [[self.a, 0, 3000]] * 2,
+            target,
+            dict(self.opts, preset="Fast", fps=25, fade=False, normalize=False),
+            lambda *_: None,
+        )
+        j.export()
+        self.assertTrue(j.copy_possible())
+        self.assertAlmostEqual(probe(str(target))[2], 6, delta=0.05)
+
+    def test_long(self):
+        target = self.dir / "long.mp4"
+        j = Export(
+            self.clips * 30,
+            target,
+            dict(self.opts, normalize=False, gpu=False),
+            lambda *_: None,
+        )
+        j.export()
+        v, a, d = probe(str(target))
+        self.assertAlmostEqual(d, 108, delta=0.06)
+        self.assertLess(abs(float(a["duration"]) - float(v["duration"])), 0.05)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
