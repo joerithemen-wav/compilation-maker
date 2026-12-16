@@ -1,8 +1,10 @@
-# Compilation Maker • 0.3 • Windows x64 preview
+# Compilation Maker • 0.4 • Windows x64 preview
 
 Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
 
 ## Review
+ 
+Next Peak pauses at the next strong peak in the available waveform. Next Motion scans forward on demand at four samples per second for significant image changes, including cuts and camera movement. Click again to cancel. Scroll over the video or timeline for nominal frame steps. Enable Center with Auto A/B to place the selected duration around the current position. Smart Shuffle separates clips from the same source whenever possible.
  
 Enable Auto A/B and choose a duration (0.1 to 3600 seconds). Click the green button or press A at the start. B is set automatically, stopping at the source end. Click again to add and advance. Drag either marker to fine tune. The setting is remembered.
 
