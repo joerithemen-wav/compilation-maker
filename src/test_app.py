@@ -71,6 +71,95 @@ class Tests(unittest.TestCase):
         self.assertEqual(app.next_peak(bytes([0, 2, 70, 2, 0]), 5000, 0), 2000)
         self.assertGreater(app.find_motion(self.a, 0, lambda: True), 0)
 
+    def test_bulk_save(self):
+        from unittest.mock import patch
+
+        app.AUTO.unlink(missing_ok=True)
+        w = app.Window()
+        w.show()
+        w.imported(w.epoch, [self.a])
+        self.assertTrue(wait(lambda: w.duration > 0))
+        w.player.pause()
+        w.auto_ab.setChecked(True)
+        w.center.setChecked(True)
+        w.seconds.setValue(1)
+        w.player.setPosition(1500)
+        w.quick.click()
+        w.add(False)
+        w.mark("a", 500)
+        w.mark("b", 900)
+        w.add(False)
+        path = self.dir / "save.cmaker"
+        with patch.object(
+            app.QFileDialog, "getSaveFileName", return_value=(str(path), "")
+        ) as picker:
+            QTest.keyClick(w, app.Qt.Key_S, app.Qt.ControlModifier)
+            self.assertTrue(path.exists())
+            w.bulk(False, 1, 1000)
+            self.assertEqual(w.clips, [[self.a, 500, 2500], [self.a, 500, 900]])
+            QTest.keyClick(w, app.Qt.Key_S, app.Qt.ControlModifier)
+            self.assertEqual(picker.call_count, 1)
+        w.open_project(path)
+        self.assertEqual(w.clips[0][1:], [500, 2500])
+        w.bulk(False, 2, 1000)
+        self.assertEqual(w.clips[0][1:], [1000, 2000])
+        w.history(False)
+        self.assertEqual(w.clips[0][1:], [500, 2500])
+        w.bulk(True, 0, 5000)
+        self.assertEqual(w.clips[1][1:], [500, 3000])
+        w.close()
+        w = app.Window()
+        self.assertEqual(w.project_path, path)
+        w.close()
+        app.AUTO.unlink(missing_ok=True)
+        app.CONFIG.unlink(missing_ok=True)
+
+    def test_no_transition(self):
+        clips = []
+        for color in ("red", "blue"):
+            p = str(self.dir / (color + ".mp4"))
+            subprocess.check_call(
+                [
+                    tool("ffmpeg"),
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color={color}:s=320x180:r=30:d=1",
+                    "-c:v",
+                    "libx264",
+                    p,
+                ]
+            )
+            clips.append([p, 0, 1000])
+        target = self.dir / "none.mp4"
+        Export(
+            clips,
+            target,
+            dict(self.opts, gpu=False, normalize=False, cross=False, fade=False),
+            lambda *_: None,
+        ).export()
+        raw = subprocess.check_output(
+            [
+                tool("ffmpeg"),
+                "-v",
+                "error",
+                "-i",
+                str(target),
+                "-vf",
+                "scale=1:1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]
+        )
+        self.assertEqual(len(raw), 180)
+        for i in range(60):
+            self.assertGreater(raw[3 * i + (0 if i < 30 else 2)], 200)
+
     def test_quick(self):
         app.AUTO.unlink(missing_ok=True)
         w = app.Window()
