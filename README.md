@@ -1,8 +1,12 @@
-# Compilation Maker • 0.2 • Windows x64 preview
+# Compilation Maker • 0.3 • Windows x64 preview
 
 Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
 
 ## Review
+ 
+Enable Auto A/B and choose a duration (0.1 to 3600 seconds). Click the green button or press A at the start. B is set automatically, stopping at the source end. Click again to add and advance. Drag either marker to fine tune. The setting is remembered.
+
+Export supports hard cuts, crossfade, fade through black, wipe left and slide left. Lengths are rounded down to whole frames and limited to one third of the shorter adjoining clip. Effects appear only in the export.
 
 Use the green button three times at the same spot. Click to set A, click again to set B and click once more to add the range and advance. Skip Clip skips a source without adding it, or jumps to the next range during queue playback.
 
