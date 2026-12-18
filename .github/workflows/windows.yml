@@ -1,5 +1,12 @@
 name: Windows portable smoke test
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**', '.github/workflows/windows.yml']
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -21,7 +28,7 @@ jobs:
           if ((Get-FileHash py.zip).Hash -ne '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3') {throw 'Python archive changed'}
           if ((Get-FileHash ff.zip).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {throw 'FFmpeg archive changed'}
           python src/package.py qt py.zip ff.zip win
-          python -m ziglang cc -target x86_64-windows-gnu -Os -municode -Wl,--subsystem,windows src/launcher.c -o win/CompilationMaker.exe
+          python -m ziglang cc -target x86_64-windows-gnu -Os -municode '-Wl,--subsystem,windows' src/launcher.c -o win/CompilationMaker.exe
       - name: Check packaged launcher
         shell: pwsh
         run: |
@@ -33,4 +40,4 @@ jobs:
       - name: Run packaged tests
         run: .\win\runtime\python.exe win/src/test_app.py
       - if: failure()
-        run: Get-Content win/data/debug.log -Tail 30
+        run: if (Test-Path win/data/debug.log) { Get-Content win/data/debug.log -Tail 30 }
