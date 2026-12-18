@@ -164,6 +164,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(temp_helper.resolve_temp_frame_set(src))==6
     assert ffmpeg.merge_video(src,fps,(1920,1080),fps,0,6)
     assert ffmpeg.restore_audio(src,dst,0,6)
+    from facefusion import video_manager
+    video_manager.clear_video_pool()
     v,a,duration=probe(dst)
     assert v['width']==1920 and a and abs(duration-.2)<.06
     process_manager.end()
