@@ -252,6 +252,168 @@ class Tests(unittest.TestCase):
                 sum(x <= 0 < y for x, y in zip(pcm, pcm[1:])), 440, delta=8
             )
 
+    def test_analysis(self):
+        import analysis_tools as ai
+
+        stop = threading.Event()
+        src = str(self.dir / "cuts.mkv")
+        subprocess.check_call(
+            [
+                tool("ffmpeg"),
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=128x72:r=24:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=white:s=128x72:r=24:d=2",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0",
+                "-c:v",
+                "libx264",
+                src,
+            ]
+        )
+        data = ai.analyze(src, stop)
+        self.assertIn(8, data["cuts"])
+        self.assertGreater(data["motion"][8], 0.9)
+        self.assertFalse(data["audio"].any())
+        self.assertGreater(ai.analyze(self.a, stop)["audio"].max(), 0)
+        app.AUTO.unlink(missing_ok=True)
+        w = app.Window()
+        w.show()
+        w.imported(w.epoch, [src, self.b])
+        self.assertTrue(wait(lambda: w.duration > 0))
+        w.player.pause()
+        w.activity.setChecked(True)
+        self.assertTrue(wait(lambda: w.strip.stats is not None))
+        w.next_scene()
+        self.assertEqual(w.player.position(), 2000)
+        w.zoom_combo.setCurrentIndex(2)
+        QTest.mouseClick(w.strip, app.Qt.LeftButton, pos=w.strip.rect().center())
+        self.assertLess(abs(w.player.position() - 2000), 10)
+        w.player.setPosition(0)
+        w.quiet.setChecked(True)
+        w.player.play()
+        self.assertTrue(wait(lambda: w.player.position() >= 1700))
+        QTest.mouseClick(w.video, app.Qt.RightButton)
+        self.assertEqual(w.index, 1)
+        w.close()
+
+    def test_multi(self):
+        app.AUTO.unlink(missing_ok=True)
+        w = app.Window()
+        w.clips = [
+            app.Clip([self.a, 0, 1800]),
+            app.Clip([self.b, 200, 2000]),
+            app.Clip([self.a, 500, 1300]),
+        ]
+        w.redraw()
+        w.queue.item(1).setSelected(True)
+        self.assertEqual(w.selected_rows(), [0, 1])
+        w.duplicate()
+        self.assertEqual(len(w.clips), 5)
+        w.history(False)
+        w.queue.item(1).setSelected(True)
+        w.remove()
+        self.assertEqual(len(w.clips), 1)
+        w.history(False)
+        w.queue.setCurrentRow(0)
+        w.ramp()
+        self.assertEqual(len(w.clips), 9)
+        self.assertEqual(app.clip_rate(w.clips[3]), 0.25)
+        self.assertEqual(w.clips[6][2], 1800)
+        w.close()
+
+    def test_sync(self):
+        import analysis_tools as ai
+
+        music = str(self.dir / "beat.wav")
+        subprocess.check_call(
+            [
+                tool("ffmpeg"),
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=if(lt(mod(t\\,0.5)\\,0.05)\\,0.7*sin(2*PI*440*t)\\,0):d=5:s=16000",
+                music,
+            ]
+        )
+        points = ai.beats(music, threading.Event())
+        self.assertTrue(any(abs(t - 1500) < 50 for t in points))
+        synced = app.sync_clips(self.clips, points, 30)
+        self.assertAlmostEqual(app.playback_ms(synced[0]), 1500, delta=50)
+        dest = self.dir / "music.mp4"
+        Export(
+            synced,
+            dest,
+            dict(
+                self.opts,
+                music=music,
+                normalize=False,
+                fade=False,
+                crop=True,
+                gpu=False,
+            ),
+            lambda *_: None,
+        ).export()
+        v, a, d = probe(str(dest))
+        self.assertAlmostEqual(d, 3.5, delta=0.09)
+        self.assertLess(abs(float(a["duration"]) - float(v["duration"])), 0.06)
+
+    @unittest.skipUnless(
+        (app.analysis_tools.MODELS / "tokenizer.json").exists(), "CLIP data missing"
+    )
+    def test_local_ai(self):
+        import analysis_tools as ai
+
+        opts = dict(
+            target=4000,
+            min=1000,
+            max=2000,
+            limit=2,
+            dedup=True,
+            slow=20,
+            shuffle=True,
+            motion=80,
+            sound=65,
+        )
+        stop = threading.Event()
+        ranked, failed = ai.rank([self.a, self.b], opts, stop, lambda *_: None)
+        self.assertFalse(failed)
+        picks = ai.generate(ranked, opts)
+        self.assertGreater(len(picks), 0)
+        self.assertLessEqual(sum((b - a) / r for p, a, b, t, r in picks), 4000)
+        dup = ai.duplicates([self.clips[0], self.clips[0]], stop, lambda *_: None)
+        self.assertEqual(dup[0][:2], (0, 1))
+        colors = []
+        for color in ("red", "blue"):
+            src = str(self.dir / ("ai" + color + ".mp4"))
+            colors.append(src)
+            subprocess.check_call(
+                [
+                    tool("ffmpeg"),
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color={color}:s=96x64:r=10:d=2",
+                    "-c:v",
+                    "libx264",
+                    src,
+                ]
+            )
+        ranked, _ = ai.rank(
+            colors, dict(opts, query="a solid blue image"), stop, lambda *_: None
+        )
+        self.assertEqual(ranked[0][1], colors[1])
+
     def test_quick(self):
         app.AUTO.unlink(missing_ok=True)
         w = app.Window()
@@ -264,8 +426,6 @@ class Tests(unittest.TestCase):
         QTest.mouseClick(w.video, app.Qt.LeftButton)
         self.assertTrue(wait(w.player.isPlaying))
         QTest.mouseClick(w.video, app.Qt.LeftButton)
-        self.assertFalse(w.player.isPlaying())
-        QTest.mouseClick(w.video, app.Qt.RightButton)
         self.assertFalse(w.player.isPlaying())
         w.player.setPosition(400)
         QTest.keyClick(w, app.Qt.Key_Right)

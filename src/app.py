@@ -1,7 +1,9 @@
 import os, sys, json, logging, logging.handlers, hashlib, random, threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-import subprocess
+import subprocess, time, tempfile
+import analysis_tools
+import numpy as np
 from engine import probe, FLAGS, ROOT, Export, Cancelled, run, tool
 
 DATA = ROOT / "data"
@@ -42,6 +44,8 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSlider,
+    QSpinBox,
+    QInputDialog,
     QDoubleSpinBox,
     QComboBox,
     QCheckBox,
@@ -244,7 +248,38 @@ class Clip(list):
         return Clip(self, self.anchor, self.rate)
 
 
+TRANSITIONS = [
+    "None (hard cut)",
+    "Crossfade",
+    "Fade through black",
+    "Wipe left",
+    "Slide left",
+]
+
+
+def sync_clips(clips, points, fps):
+    import bisect
+
+    out = []
+    elapsed = 0
+    for i, c in enumerate(clips):
+        path, a, b = c
+        target = elapsed + playback_ms(c)
+        idx = bisect.bisect_right(points, target) - 1
+        if (
+            i < len(clips) - 1
+            and idx >= 0
+            and points[idx] > elapsed + 150
+            and target - points[idx] <= 1000
+        ):
+            b = min(b, a + round((points[idx] - elapsed) * clip_rate(c)))
+        out.append(Clip([path, a, b], None, clip_rate(c)))
+        elapsed += max(1, round(playback_ms(out[-1]) * fps / 1000)) * 1000 / fps
+    return out
+
+
 class Events(QObject):
+    analysis = Signal(int, object)
     motion = Signal(int, int)
     imported = Signal(int, list)
     peaks = Signal(int, bytes)
@@ -367,18 +402,34 @@ class Strip(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.o = owner
-        self.setFixedHeight(130)
+        self.setFixedHeight(150)
+        self.stats = None
+        self.zoom = 1
+        self.left = 0
         self.wave = b""
         self.message = ""
         self.pics = {}
         self.drag = None
 
+    def zoom_to(self, factor):
+        self.zoom = factor
+        self.left = max(
+            0,
+            min(
+                self.o.duration * (1 - 1 / factor),
+                self.o.player.position() - self.o.duration / (2 * factor),
+            ),
+        )
+        self.update()
+
     def paintEvent(self, e):
         p = QPainter(self)
-        w = self.width()
+        w = self.width() * self.zoom
         o = self.o
         d = max(o.duration, 1)
         p.fillRect(self.rect(), QColor("#101215"))
+        offset = int(self.left * w / d)
+        p.translate(-offset, 0)
         for i, key in enumerate(o.times):
             if key in self.pics:
                 p.drawPixmap(QRect(i * w // 12, 12, w // 12 + 1, 60), self.pics[key])
@@ -396,7 +447,7 @@ class Strip(QWidget):
             p.setPen(Qt.black)
             p.drawText(left + 4, 14, t)
         if self.wave:
-            for x in range(w):
+            for x in range(offset, offset + self.width()):
                 lo = x * len(self.wave) // w
                 hi = max(lo + 1, (x + 1) * len(self.wave) // w)
                 amp = int(22 * (max(self.wave[lo:hi]) / 128) ** 0.65)
@@ -405,13 +456,38 @@ class Strip(QWidget):
         else:
             p.setPen(QColor("#aab7bf"))
             p.drawText(10, 109, self.message)
-        p.fillRect(pos, 18, 2, 110, QColor("white"))
+        if self.stats is not None:
+            data = self.stats
+            for col in range(offset, offset + self.width()):
+                idx = min(len(data["motion"]) - 1, int(col * d / w / 250))
+                intensity = max(float(data["motion"][idx]), float(data["audio"][idx]))
+                p.fillRect(
+                    col,
+                    131,
+                    1,
+                    11,
+                    QColor.fromHsv(
+                        round(178 * (1 - intensity)), 190, round(75 + 175 * intensity)
+                    ),
+                )
+            for cut in data["cuts"]:
+                p.fillRect(int(cut * 250 * w / d), 75, 2, 68, QColor("#ffac52"))
+        for path, start, end in o.clips:
+            if path == o.path:
+                p.fillRect(
+                    int(start * w / d),
+                    144,
+                    max(2, int((end - start) * w / d)),
+                    5,
+                    QColor("#71a7ff"),
+                )
+        p.fillRect(pos, 18, 2, 132, QColor("white"))
         p.end()
 
     def mousePressEvent(self, e):
         o = self.o
-        x = e.position().x()
-        scale = self.width() / max(o.duration, 1)
+        scale = self.width() * self.zoom / max(o.duration, 1)
+        x = e.position().x() + self.left * scale
         self.drag = (
             "seek"
             if e.position().y() > 79
@@ -429,7 +505,16 @@ class Strip(QWidget):
         if not self.drag:
             return
         o = self.o
-        t = max(0, min(o.duration, round(e.position().x() * o.duration / self.width())))
+        t = max(
+            0,
+            min(
+                o.duration,
+                round(
+                    self.left
+                    + e.position().x() * o.duration / (self.width() * self.zoom)
+                ),
+            ),
+        )
         if self.drag != "seek":
             o.mark(self.drag, t)
         o.player.setPosition(t)
@@ -441,10 +526,12 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.6")
+        self.setWindowTitle("Compilation Maker 0.7")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
+        self.analysis_stop = threading.Event()
         self.events = Events()
+        self.events.analysis.connect(self.show_analysis)
         self.events.peaks.connect(self.draw_wave)
         self.wave_pool = ThreadPoolExecutor(1)
         self.events.imported.connect(self.imported)
@@ -480,6 +567,10 @@ class Window(QWidget):
         self.video.installEventFilter(self)
         self.scroll_delta = 0
         self.queue = QListWidget()
+        self.queue.setToolTip(
+            "Ctrl or Shift selects multiple clips. Blue bars show saved ranges."
+        )
+        self.queue.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.queue.setFocusPolicy(Qt.NoFocus)
         self.queue.setIconSize(QSize(76, 44))
         self.queue.setDragDropMode(QAbstractItemView.InternalMove)
@@ -540,6 +631,26 @@ class Window(QWidget):
             self.sound,
             vol,
             button("Full", self.full),
+        )
+        self.activity = QCheckBox("Activity")
+        self.quiet = QCheckBox("Skip quiet")
+        self.activity.toggled.connect(
+            lambda on: self.analyze_current() if on else self.show_empty()
+        )
+        self.quiet.toggled.connect(
+            lambda on: self.activity.setChecked(True) if on else None
+        )
+        self.zoom_combo = combo(["1×", "2×", "4×", "8×", "16×"])
+        self.zoom_combo.currentIndexChanged.connect(lambda i: self.strip.zoom_to(2**i))
+        row(
+            left,
+            button("AI tools", self.ai_menu, True),
+            self.activity,
+            self.quiet,
+            button("Next scene", self.next_scene),
+            None,
+            QLabel("Timeline"),
+            self.zoom_combo,
         )
         left.addWidget(self.strip)
         self.auto_ab = QCheckBox("Auto A/B")
@@ -731,7 +842,15 @@ class Window(QWidget):
         else:
             self.advance(1)
 
+    def show_empty(self):
+        self.analysis_stop.set()
+        self.analysis_stop = threading.Event()
+        self.strip.stats = None
+        self.strip.update()
+        self.quiet.setChecked(False)
+
     def check_bounds(self):
+        self.quiet_skip()
         if (
             self.duration
             and self.player.isPlaying()
@@ -798,7 +917,12 @@ class Window(QWidget):
     def reset(self):
         self.epoch += 1
         self.cancel_motion()
+        self.analysis_stop.set()
+        self.analysis_stop = threading.Event()
+        self.strip.stats = None
+        self.zoom_combo.setCurrentIndex(0)
         self.generation += 1
+        self.transition_index = 0
         self.project_path = None
         self.lengths = {}
         self.current_anchor = None
@@ -928,6 +1052,10 @@ class Window(QWidget):
 
     def load(self, path, mode, state):
         self.cancel_motion()
+        self.analysis_stop.set()
+        self.analysis_stop = threading.Event()
+        self.strip.stats = None
+        self.zoom_combo.setCurrentIndex(0)
         self.generation += 1
         self.current_anchor = None
         self.pending = None
@@ -985,6 +1113,8 @@ class Window(QWidget):
         )
         self.times = [int(i * self.duration / 12) for i in range(12)]
         gen = self.generation
+        if self.activity.isChecked() and self.mode == "review":
+            self.analyze_current()
         if self.player.audioTracks():
             self.player.setActiveAudioTrack(0)
             self.strip.message = "Reading audio…"
@@ -1039,6 +1169,14 @@ class Window(QWidget):
         if not self.duration:
             return
         pos = self.player.position()
+        if (
+            self.strip.zoom > 1
+            and not self.strip.drag
+            and not self.strip.left
+            <= pos
+            <= self.strip.left + self.duration / self.strip.zoom
+        ):
+            self.strip.zoom_to(self.strip.zoom)
         self.strip.update()
         self.clock.setText(
             f"{stamp(pos)}  /  {stamp(self.duration)}       A  {stamp(self.a)}     B  {stamp(self.b)}      Selected  {stamp(self.b - self.a)}"
@@ -1075,6 +1213,13 @@ class Window(QWidget):
             self.player.play()
 
     def eventFilter(self, obj, event):
+        if (
+            obj is self.video
+            and event.type() == QEvent.MouseButtonRelease
+            and event.button() == Qt.RightButton
+        ):
+            self.skip_clip()
+            return True
         if (
             obj is self.video
             and event.type() == QEvent.MouseButtonRelease
@@ -1256,6 +1401,7 @@ class Window(QWidget):
         self.pool.submit(thumbnail, self.events, path, a, lambda: self.epoch == epoch)
 
     def summary(self):
+        self.strip.update()
         self.total.setText(
             f"{len(self.clips)} clips     {stamp(sum(playback_ms(c) for c in self.clips))}"
         )
@@ -1271,7 +1417,10 @@ class Window(QWidget):
         if self.mode != "review":
             self.resume()
         self.checkpoint()
-        self.clips.insert(row - int(row > start), self.clips.pop(start))
+        group = self.clips[start : end + 1]
+        del self.clips[start : end + 1]
+        target = row - len(group) if row > start else row
+        self.clips[target:target] = group
         self.autosave()
 
     def modify(self, fn):
@@ -1286,10 +1435,367 @@ class Window(QWidget):
         self.autosave()
 
     def remove(self):
-        self.modify(lambda i: self.clips.pop(i))
+        rows = self.selected_rows()
+        if rows:
+            self.replace_queue(
+                [c for i, c in enumerate(self.clips) if i not in rows], rows[0]
+            )
 
     def duplicate(self):
-        self.modify(lambda i: self.clips.insert(i, self.clips[i].copy()))
+        rows = self.selected_rows()
+        if rows:
+            j = rows[-1] + 1
+            self.replace_queue(
+                self.clips[:j] + [self.clips[i].copy() for i in rows] + self.clips[j:],
+                j,
+            )
+
+    def selected_rows(self):
+        return sorted(i.row() for i in self.queue.selectedIndexes()) or (
+            [self.queue.currentRow()] if self.queue.currentRow() >= 0 else []
+        )
+
+    def replace_queue(self, clips, index=0):
+        if self.mode != "review":
+            self.resume()
+        self.checkpoint()
+        self.clips = clips
+        self.redraw(index)
+        self.autosave()
+        self.strip.update()
+
+    def ramp(self):
+        rows = self.selected_rows()
+        if not rows:
+            return self.status.setText("Select one or more clips first")
+        output = []
+        for i, c in enumerate(self.clips):
+            path, a, b = c
+            if i not in rows or b - a < 700:
+                output.append(c)
+                continue
+            rates = [1, 0.75, 0.5, 0.25, 0.5, 0.75, 1]
+            for j, r in enumerate(rates):
+                output.append(
+                    Clip(
+                        [path, a + (b - a) * j // 7, a + (b - a) * (j + 1) // 7],
+                        None,
+                        r,
+                    )
+                )
+        if len(output) == len(self.clips):
+            return self.status.setText("Select clips at least 0.7 seconds long")
+        self.replace_queue(output, rows[0])
+        self.status.setText(
+            "Speed ramp • 7 editable stages per clip. Export with hard cuts."
+        )
+
+    def task(self, title, operation):
+        self.player.pause()
+        self.cancel_motion()
+        stop = threading.Event()
+        dialog = QProgressDialog(title, "Cancel", 0, 0, self)
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.canceled.connect(stop.set)
+        dialog.show()
+        state = []
+
+        def update(i, n, label):
+            state[:] = [i, n, label]
+
+        future = self.scanner.submit(operation, stop, update)
+        try:
+            while not future.done():
+                QApplication.processEvents()
+                if dialog.wasCanceled():
+                    stop.set()
+                if state and not stop.is_set():
+                    i, n, label = state[:]
+                    dialog.setRange(0, n)
+                    dialog.setValue(i)
+                    dialog.setLabelText(f"{title}   {i + 1}/{n}   {label}")
+                time.sleep(0.025)
+            if stop.is_set():
+                return None
+            return future.result()
+        except Cancelled:
+            return None
+        except Exception as e:
+            logging.exception("Analysis")
+            self.warn(str(e))
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    def ai_menu(self):
+        if not self.fileset:
+            return self.status.setText("Import videos first")
+        menu = QMenu(self)
+        for label, fn in [
+            ("Auto Pilot", self.autopilot),
+            ("Find highlights in this video", lambda: self.search(True)),
+            ("Search videos by description", lambda: self.search(False)),
+            ("Check queue for duplicates", self.check_duplicates),
+            ("Save shuffled project variants", self.variants),
+            ("Speed ramp selected clips", self.ramp),
+        ]:
+            menu.addAction(label, fn)
+        menu.exec(self.cursor().pos())
+
+    def search(self, highlight):
+        query = ""
+        if not highlight:
+            query, ok = QInputDialog.getText(
+                self,
+                "Visual search",
+                "Describe an image in English, e.g. crowd at night",
+            )
+            if not ok or not query.strip():
+                return
+        paths = [self.path] if highlight else self.fileset.copy()
+        result = self.task(
+            "Finding moments",
+            lambda stop, progress: analysis_tools.rank(
+                paths, dict(query=query, motion=80, sound=65), stop, progress
+            ),
+        )
+        if not result:
+            return
+        ranked, failed = result
+        picks = []
+        for item in ranked:
+            if all(p[1] != item[1] or abs(p[2] - item[2]) > 2000 for p in picks):
+                picks.append(item)
+            if len(picks) == 40:
+                break
+        names = [
+            f"{i + 1}   {Path(p).name}    {stamp(t)}"
+            for i, (_, p, t, _, _) in enumerate(picks)
+        ]
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Ranked matches",
+            f"Jump to a result • {len(failed)} skipped",
+            names,
+            0,
+            False,
+        )
+        if ok:
+            _, path, t, d, _ = picks[names.index(choice)]
+            self.remember()
+            self.index = self.fileset.index(path)
+            self.done = False
+            self.load(path, "review", [t, max(0, t - 1500), min(t + 1500, d)])
+
+    def autopilot(self):
+        d = QDialog(self)
+        d.setWindowTitle("Auto Pilot")
+        form = QFormLayout(d)
+        fields = {}
+        for key, label, default, low, high in [
+            ("target", "Target seconds", 600, 1, 86400),
+            ("min", "Minimum source seconds", 3, 1, 600),
+            ("max", "Maximum source seconds", 6, 1, 600),
+            ("limit", "Clips per source", 3, 1, 500),
+            ("motion", "Motion weight", 80, 0, 100),
+            ("sound", "Audio weight", 65, 0, 100),
+            ("slow", "Chance of 0.5× (%)", 0, 0, 100),
+            ("variants", "Versions", 1, 1, 10),
+        ]:
+            field = QSpinBox()
+            field.setRange(low, high)
+            field.setValue(default)
+            fields[key] = field
+            form.addRow(label, field)
+        for key, label in [
+            ("dedup", "Avoid similar shots"),
+            ("shuffle", "Smart shuffle"),
+        ]:
+            field = QCheckBox(label)
+            field.setChecked(True)
+            fields[key] = field
+            form.addRow(field)
+        transition = combo(TRANSITIONS)
+        form.addRow("Export transition", transition)
+        if not confirm(d, form):
+            return
+        opts = {
+            k: (v.value() if isinstance(v, QSpinBox) else v.isChecked())
+            for k, v in fields.items()
+        }
+        for k in ("target", "min", "max"):
+            opts[k] *= 1000
+        if opts["min"] > min(opts["target"], opts["max"]):
+            return self.warn("Check minimum and target durations.")
+        paths = self.fileset.copy()
+        result = self.task(
+            "Auto Pilot",
+            lambda stop, progress: analysis_tools.rank(paths, opts, stop, progress),
+        )
+        if not result:
+            return
+        ranked, failed = result
+        versions = []
+        for i in range(opts["variants"]):
+            batch = [
+                Clip([p, a, b], ("center", t), rate)
+                for p, a, b, t, rate in analysis_tools.generate(ranked, opts, i)
+            ]
+            if batch:
+                versions.append(smart_order(batch) if opts["shuffle"] else batch)
+        if not versions:
+            return self.warn("No clips fit. Reduce the minimum length.")
+        first = versions[0]
+        if (
+            QMessageBox.question(
+                self,
+                "Auto Pilot",
+                f"Replace the queue with {len(first)} clips ({stamp(sum(map(playback_ms, first)))})? {len(failed)} sources skipped. Ctrl+Z restores the queue.",
+            )
+            != QMessageBox.Yes
+        ):
+            return
+        self.transition_index = transition.currentIndex()
+        self.replace_queue(first)
+        if len(versions) > 1:
+            self.save_variants(versions)
+
+    def variants(self):
+        if len(self.clips) < 2:
+            return self.status.setText("Add two or more clips first.")
+        n, ok = QInputDialog.getInt(
+            self, "Project variants", "Number of shuffled copies", 3, 1, 20
+        )
+        if ok:
+            versions = []
+            for _ in range(n * 10):
+                items = smart_order(self.clips)
+                if items not in versions:
+                    versions.append(items)
+                if len(versions) == n:
+                    break
+            self.save_variants(versions)
+
+    def save_variants(self, versions):
+        directory = QFileDialog.getExistingDirectory(self, "Save project copies")
+        if not directory:
+            return
+        try:
+            folder = Path(tempfile.mkdtemp(prefix="Compilation-", dir=directory))
+            for i, clips in enumerate(versions):
+                data = self.project()
+                data.update(
+                    clips=clips,
+                    rates=list(map(clip_rate, clips)),
+                    anchors=[getattr(c, "anchor", None) for c in clips],
+                )
+                save(folder / f"Version-{i + 1}.cmaker", data)
+            self.status.setText(f"Saved {len(versions)} projects in {folder.name}")
+        except OSError as e:
+            self.warn(str(e))
+
+    def check_duplicates(self):
+        if len(self.clips) < 2:
+            return self.status.setText("Add two or more clips first")
+        clips = self.clips.copy()
+        pairs = self.task(
+            "Comparing clips",
+            lambda stop, progress: analysis_tools.duplicates(clips, stop, progress),
+        )
+        if pairs is None:
+            return
+        if not pairs:
+            return self.status.setText("No likely duplicates found")
+        self.queue.clearSelection()
+        for a, b, score in pairs:
+            self.queue.item(b).setSelected(True)
+        QMessageBox.information(
+            self,
+            "Review possible duplicates",
+            "Later matches selected. Review before removing.\n"
+            + "\n".join(
+                f"#{a + 1} and #{b + 1}   {score:.1%} similarity"
+                for a, b, score in pairs[:20]
+            ),
+        )
+
+    def analyze_current(self):
+        if not self.duration:
+            return
+        gen = self.generation
+        path = self.path
+        flag = self.analysis_stop
+
+        def analyze():
+            try:
+                result = analysis_tools.analyze(path, flag)
+                if not flag.is_set():
+                    self.events.analysis.emit(gen, result)
+            except Cancelled:
+                pass
+            except Exception:
+                logging.exception("Analysis failed")
+                if not flag.is_set():
+                    self.events.analysis.emit(gen, None)
+
+        self.pool.submit(analyze)
+
+    def show_analysis(self, gen, data):
+        if gen != self.generation:
+            return
+        self.strip.stats = data
+        if data is not None:
+            self.strip.active = np.flatnonzero(
+                (data["motion"] > 0.13) | (data["audio"] > 0.12)
+            )
+        self.strip.update()
+        if data is None:
+            self.status.setText("Cannot read activity for this source")
+        else:
+            self.status.setText(
+                f"{len(data['cuts'])} scene cuts • orange ticks   /   blue bars = queued ranges"
+            )
+
+    def next_scene(self):
+        if self.strip.stats is None:
+            if not self.activity.isChecked():
+                self.activity.setChecked(True)
+            else:
+                self.analyze_current()
+            return self.status.setText("Analyzing scenes…")
+        target = next(
+            (
+                int(i) * 250
+                for i in self.strip.stats["cuts"]
+                if i * 250 > self.player.position() + 100
+            ),
+            None,
+        )
+        if target is None:
+            return self.status.setText("No further cuts detected")
+        self.player.setPosition(target)
+
+    def quiet_skip(self):
+        data = self.strip.stats
+        if (
+            data is None
+            or self.mode != "review"
+            or self.loop.isChecked()
+            or not self.quiet.isChecked()
+            or not self.player.isPlaying()
+        ):
+            return
+        i = self.player.position() // 250
+        if i < 0 or i + 5 >= len(data["audio"]):
+            return
+        if data["motion"][i] > 0.13 or data["audio"][i] > 0.12:
+            return
+        idx = self.strip.active
+        j = int(idx.searchsorted(i))
+        if j < len(idx) and idx[j] - i >= 5:
+            self.player.setPosition(int(idx[j] - 1) * 250)
 
     def slow_dialog(self):
         i = self.queue.currentRow()
@@ -1301,7 +1807,7 @@ class Window(QWidget):
         d = QDialog(self)
         d.setWindowTitle("Slow motion")
         form = QFormLayout(d)
-        scope = combo([f"Selected clip {i + 1}", "All clips"])
+        scope = combo([f"Selected clips ({len(self.selected_rows())})", "All clips"])
         speed = combo(
             ["1×   Normal", "0.75×", "0.5×", "0.25×"],
             RATES.index(clip_rate(self.clips[i])),
@@ -1310,16 +1816,21 @@ class Window(QWidget):
         form.addRow("Speed", speed)
         form.addRow(QLabel("Applies to queue preview and export."))
         if confirm(d, form):
-            self.change_rate(i, RATES[speed.currentIndex()], scope.currentIndex() == 1)
+            self.change_rate(
+                i,
+                RATES[speed.currentIndex()],
+                scope.currentIndex() == 1,
+                self.selected_rows(),
+            )
 
-    def change_rate(self, index, rate, all_clips=False):
+    def change_rate(self, index, rate, all_clips=False, rows=None):
         if rate not in RATES:
             return
         if self.mode != "review":
             self.resume()
         self.checkpoint()
         for i, c in enumerate(self.clips):
-            if all_clips or index == i:
+            if all_clips or i in (rows or [index]):
                 self.clips[i] = Clip(c, getattr(c, "anchor", None), rate)
         self.redraw(index)
         self.autosave()
@@ -1335,7 +1846,13 @@ class Window(QWidget):
         d = QDialog(self)
         d.setWindowTitle("Bulk edit A/B")
         f = QFormLayout(d)
-        scope = combo([f"Auto A/B only ({count})", f"All clips ({len(self.clips)})"])
+        scope = combo(
+            [
+                f"Auto A/B only ({count})",
+                f"All clips ({len(self.clips)})",
+                "Selected clips",
+            ]
+        )
         operation = combo(["Set duration", "Extend by", "Shorten by"])
         seconds = QDoubleSpinBox()
         seconds.setRange(0.1, 3600)
@@ -1352,12 +1869,13 @@ class Window(QWidget):
         )
         if confirm(d, f):
             self.bulk(
-                scope.currentIndex() == 1,
+                scope.currentIndex() != 0,
                 operation.currentIndex(),
                 round(seconds.value() * 1000),
+                self.selected_rows() if scope.currentIndex() == 2 else None,
             )
 
-    def bulk(self, include_all, op, ms):
+    def bulk(self, include_all, op, ms, rows=None):
         updated = self.clips.copy()
         changed = skipped = 0
         unknown = list(
@@ -1394,6 +1912,8 @@ class Window(QWidget):
         for i, c in enumerate(self.clips):
             path, a, b = c
             anchor = getattr(c, "anchor", None)
+            if rows is not None and i not in rows:
+                continue
             if not include_all and not anchor:
                 continue
             end = self.lengths.get(path, 0)
@@ -1461,6 +1981,7 @@ class Window(QWidget):
         self.remember()
         return dict(
             version=1,
+            transition_index=self.transition_index,
             files=self.fileset,
             index=self.index,
             clips=self.clips,
@@ -1594,6 +2115,11 @@ class Window(QWidget):
                 and target.is_file()
             ):
                 self.project_path = target
+            self.transition_index = (
+                obj.get("transition_index", 0)
+                if obj.get("transition_index", 0) in range(5)
+                else 0
+            )
             self.fileset = files
             self.index = i
             self.states = states
@@ -1667,20 +2193,30 @@ class Window(QWidget):
             checks[k] = QCheckBox(label)
             f.addRow(checks[k])
         checks["gpu"].setChecked(True)
-        transition = combo(
-            [
-                "None (hard cut)",
-                "Crossfade",
-                "Fade through black",
-                "Wipe left",
-                "Slide left",
-            ]
+        transition = combo(TRANSITIONS, self.transition_index)
+        for k, label in [
+            ("crop", "Smart crop • follow motion (16:9)"),
+            ("rife", "RIFE • smooth slow clips (Vulkan)"),
+            ("upscale", "Real-ESRGAN • upscale small sources (Vulkan)"),
+            ("sync", "Beat Sync • replace audio with music"),
+        ]:
+            checks[k] = QCheckBox(label)
+            f.addRow(checks[k])
+        checks["sync"].toggled.connect(
+            lambda on: transition.setCurrentIndex(0) if on else None
         )
+        checks["sync"].toggled.connect(transition.setDisabled)
         length = combo(["0.1", "0.25", "0.5", "1"], 1)
-        length.setEnabled(False)
+        length.setEnabled(transition.currentIndex() > 0)
+        checks["fade"].setDisabled(transition.currentIndex() > 0)
         transition.currentIndexChanged.connect(lambda i: length.setEnabled(i > 0))
         transition.currentIndexChanged.connect(
             lambda i: checks["fade"].setDisabled(i > 0)
+        )
+        f.addRow(
+            QLabel(
+                "AI uses temporary PNG frames. Check free disk space.\nBeat Sync trims cuts and replaces the original sound."
+            )
         )
         f.addRow("Transition", transition)
         f.addRow("Duration (s)", length)
@@ -1711,7 +2247,22 @@ class Window(QWidget):
             codec=["h264", "hevc"][codec.currentIndex()],
             **{k: c.isChecked() for k, c in checks.items()},
         )
-        self.job = Export(self.clips.copy(), path, options, self.events.progress.emit)
+        clips = self.clips.copy()
+        if options["sync"]:
+            music = QFileDialog.getOpenFileName(
+                self, "Select music", "", "Music (*.mp3 *.wav *.flac *.m4a *.ogg *.aac)"
+            )[0]
+            if not music:
+                return
+            points = self.task(
+                "Detecting beats",
+                lambda stop, progress: analysis_tools.beats(music, stop),
+            )
+            if not points:
+                return
+            clips = sync_clips(clips, points, options["fps"])
+            options["music"] = music
+        self.job = Export(clips, path, options, self.events.progress.emit)
         self.dialog = QProgressDialog("Checking sources…", "Cancel", 0, 100, self)
         self.dialog.setWindowTitle("Export")
         self.dialog.setWindowModality(Qt.WindowModal)
@@ -1753,6 +2304,10 @@ class Window(QWidget):
             return
         self.autosave()
         self.cancel_motion()
+        self.analysis_stop.set()
+        self.analysis_stop = threading.Event()
+        self.strip.stats = None
+        self.zoom_combo.setCurrentIndex(0)
         self.generation += 1
         self.epoch += 1
         self.player.stop()

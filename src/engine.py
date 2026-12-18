@@ -183,6 +183,8 @@ class Export:
             self.publish(self.out)
 
     def copy_possible(self):
+        if any(self.o.get(k) for k in ("crop", "rife", "upscale", "music")):
+            return False
         if any(getattr(c, "rate", 1) != 1 for c in self.clips):
             return False
         o = self.o
@@ -254,11 +256,34 @@ class Export:
             after = overlaps[i]
             length = (sizes[i] - before) / fps
 
+            self.stage = int(92 * done / total)
+            input_count = 0
+
             def source(j, skip, frames, k):
+                nonlocal input_count
+                from effects import crop_filter, process_frames
+
                 path, a, b = self.clips[j]
                 v, s, _ = self.meta[path]
                 d = frames / fps
                 rate = rates[j]
+                base = input_count
+                input_count += 1
+                start = a / 1000 + skip * rate / fps
+                crop = crop_filter(self, path, start, d * rate, w, h)
+                vin = f"{base}:{v['index']}"
+                scale_time = rate
+                if (o.get("rife") and rate < 1) or (
+                    o.get("upscale") and v["height"] < h
+                ):
+                    sequence, n = process_frames(
+                        self, path, start, d * rate, frames, rate, k, crop
+                    )
+                    vin = f"{input_count}:v:0"
+                    input_count += 1
+                    crop = ""
+                    scale_time = 1
+
                 args.extend(
                     [
                         "-ss",
@@ -271,11 +296,15 @@ class Export:
                         path,
                     ]
                 )
+                if vin.endswith(":v:0"):
+                    args.extend(
+                        ["-framerate", str(n / d), "-start_number", "1", "-i", sequence]
+                    )
                 filters.append(
-                    f"[{k}:{v['index']}]settb=AVTB,setpts=(PTS-STARTPTS)/{rate},scale=w='if(gt(dar,{w}/{h}),{w},max(2,trunc({h}*dar/2)*2))':h='if(gt(dar,{w}/{h}),max(2,trunc({w}/dar/2)*2),{h})',setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},format=yuv420p,settb=1/{fps},setpts=N,fps={fps}[v{k}]"
+                    f"[{vin}]{crop}settb=AVTB,setpts=(PTS-STARTPTS)/{scale_time},scale=w='if(gt(dar,{w}/{h}),{w},max(2,trunc({h}*dar/2)*2))':h='if(gt(dar,{w}/{h}),max(2,trunc({w}/dar/2)*2),{h})',setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},format=yuv420p,settb=1/{fps},setpts=N,fps={fps}[v{k}]"
                 )
                 af = (
-                    f"[{k}:{s['index']}]aresample=48000:async=1:first_pts=0"
+                    f"[{base}:{s['index']}]aresample=48000:async=1:first_pts=0"
                     if s
                     else "anullsrc=r=48000:cl=stereo"
                 )
@@ -349,6 +378,11 @@ class Export:
                     gpu = False
                     self.o["gpu"] = False
                     return self.render()
+            import shutil
+
+            for folder in ("ai0", "ai1"):
+                if (self.tmp / folder).exists():
+                    shutil.rmtree(self.tmp / folder)
             manifest.append(f"file {name}\nduration {length:.9f}\n")
             done += length
         (self.tmp / "list.txt").write_text("".join(manifest), encoding="ascii")
@@ -358,6 +392,22 @@ class Export:
                 "concat",
                 "-i",
                 "list.txt",
+                *(
+                    [
+                        "-protocol_whitelist",
+                        "file",
+                        "-i",
+                        o["music"],
+                        "-map",
+                        "0:v",
+                        "-map",
+                        "1:a:0",
+                        "-t",
+                        str(total),
+                    ]
+                    if o.get("music")
+                    else []
+                ),
                 "-c:v",
                 "copy",
                 "-c:a",
@@ -365,7 +415,7 @@ class Export:
                 "-b:a",
                 "192k",
                 "-af",
-                "aresample=async=1:first_pts=0",
+                "aresample=async=1:first_pts=0" + (",apad" if o.get("music") else ""),
             ],
             self.out,
             0.92,
