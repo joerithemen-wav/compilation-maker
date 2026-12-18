@@ -1,4 +1,4 @@
-# Compilation Maker 0.13 • Windows x64
+# Compilation Maker 0.13.1 • Windows x64
 
 Export > Enhancement is independent of the encoding preset. Off keeps the previous defaults. Fast reduces noise and block edges, sharpens lightly and uses Lanczos on sources with a short side below 1080 pixels. It needs no AI frame files. Restore and Fast never apply the cleanup twice. Balanced uses Real-ESRGAN AnimeVideo v3 2× only for sources below 1080p that fit inside the output at native size with room to enlarge. This animation model may smooth live footage. Ultra keeps x4plus for sources below the output height. Both AI options use Vulkan and temporary PNG files. Try Fast first for live footage.
 

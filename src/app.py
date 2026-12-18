@@ -527,7 +527,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.13")
+        self.setWindowTitle("Compilation Maker 0.13.1")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.analysis_stop = threading.Event()

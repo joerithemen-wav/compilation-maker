@@ -230,8 +230,46 @@ def configure():
 handles = []
 
 
+def media_progress(commands, update_progress):
+    """Drain FFmpeg progress separately from errors, including Windows pipe failures."""
+    from engine import tool
+    from facefusion import process_manager
+
+    args = [
+        tool("ffmpeg"),
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        *commands,
+    ]
+    with (
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=errors, creationflags=FLAGS
+        ) as proc,
+    ):
+        for line in proc.stdout:
+            if process_manager.is_stopping():
+                proc.terminate()
+                break
+            if line.startswith(b"frame="):
+                update_progress(int(line.split(b"=", 1)[1]))
+        if proc.wait():
+            errors.seek(max(0, errors.tell() - 1600))
+            reason = " ".join(errors.read().decode(errors="replace").split())
+            print(f"\nCM_MEDIA_ERROR FFmpeg ({proc.returncode}): {reason}", flush=True)
+        return proc
+
+
 def watch():
-    from facefusion import inference_manager
+    from facefusion import inference_manager, ffmpeg, ffmpeg_builder
+
+    # FaceFusion 3.7.1 still uses -vsync 0, removed in current FFmpeg.
+    ffmpeg_builder.prevent_frame_drop = lambda: ["-fps_mode", "passthrough"]
+    ffmpeg.run_ffmpeg_with_progress = media_progress
     from facefusion.workflows import image_to_video as core
     from facefusion import content_analyser, core as pipeline
 
@@ -281,6 +319,12 @@ def watch():
     class Analysis(Frames):
         phase = "Content analysis"
 
+    class Media(Frames):
+        @property
+        def phase(self):
+            return self.desc.capitalize()
+
+    ffmpeg.tqdm = Media
     core.tqdm = Frames
     content_analyser.tqdm = Analysis
 

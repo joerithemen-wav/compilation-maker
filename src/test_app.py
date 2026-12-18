@@ -146,10 +146,32 @@ with tempfile.TemporaryDirectory() as tmp:
     onnx.save(h.make_model(g,ir_version=8,opset_imports=[h.make_opsetid('',13)]),path)
     session=inference_manager.create_inference_session(path,['CPUExecutionProvider'])
     assert session.run(None,{'x':np.array([3],dtype=np.float32)})[0][0]==3
+    import subprocess
+    from engine import tool,probe
+    from facefusion import ffmpeg,process_manager,state_manager,temp_helper
+    src=str(Path(tmp)/'test input.mp4')
+    dst=str(Path(tmp)/'test output.mp4')
+    command=[tool('ffmpeg'),'-v','error','-f','lavfi','-i','testsrc2=s=1920x1080:r=30:d=0.2','-f','lavfi','-i','sine=d=0.2','-c:v','libx264','-preset','ultrafast',src]
+    subprocess.run(command,check=True)
+    old=subprocess.run([tool('ffmpeg'),'-v','error','-i',src,'-vsync','0','-f','null','-'],capture_output=True)
+    print("Legacy vsync test",old.returncode,old.stderr[:180],flush=True)
+    for k,value in dict(temp_path=tmp,temp_frame_format="png",log_level="info",output_video_encoder="libx264",output_video_preset="ultrafast",output_video_quality=70,output_audio_encoder="aac",output_audio_quality=80,output_audio_volume=100).items():
+        state_manager.init_item(k,value)
+    process_manager.start()
+    temp_helper.create_temp_directory(src)
+    fps=30.00028063873376
+    assert ffmpeg.extract_frames(src,(1920,1080),fps,0,6)
+    assert len(temp_helper.resolve_temp_frame_set(src))==6
+    assert ffmpeg.merge_video(src,fps,(1920,1080),fps,0,6)
+    assert ffmpeg.restore_audio(src,dst,0,6)
+    v,a,duration=probe(dst)
+    assert v['width']==1920 and a and abs(duration-.2)<.06
+    process_manager.end()
 """
         cmd = args.copy()
         cmd[cmd.index("-c") + 1] = script
         check = subprocess.run(cmd, cwd=home, env=env, capture_output=True, timeout=90)
+        print(check.stdout.decode(errors="replace")[-1400:])
         self.assertEqual(check.returncode, 0, check.stderr[-1400:])
         with patch("effects.subprocess.Popen", side_effect=AssertionError):
             self.assertEqual(effects.fusion_setup(job)[0], args)

@@ -234,6 +234,10 @@ def swap_attempt(job, command, home, env, cache, backend, photo, target, dest):
             if code or not output.is_file():
                 logs.seek(max(0, logs.tell() - 8192))
                 tail = logs.read().decode(errors="replace")
+                if "CM_MEDIA_ERROR " in tail:
+                    reason = tail.rsplit("CM_MEDIA_ERROR ", 1)[1].splitlines()[0]
+                    logging.error("FaceFusion media failure: %s", reason)
+                    raise ValueError(reason)
                 if "CM_CONTENT_STOP" in tail:
                     raise ValueError(
                         "FaceFusion stopped because its content filter flagged explicit material. No face swap was saved."
