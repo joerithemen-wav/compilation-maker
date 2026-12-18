@@ -3,6 +3,7 @@
 import os, subprocess, tempfile, shutil, logging
 from pathlib import Path
 from engine import FLAGS, ROOT, tool
+import fusion_runtime as runtime
 
 AI = Path(os.environ.get("CM_AI", ROOT / "ai"))
 
@@ -68,31 +69,19 @@ def fusion_download(directory, urls):
         print("Downloading " + name, flush=True)
         with tempfile.TemporaryDirectory(dir=folder) as temp:
             path = Path(temp) / name
-            subprocess.run(
-                [
-                    "curl",
-                    "-q",
-                    "--proto",
-                    "=https",
-                    "-fsSL",
-                    "--retry",
-                    "2",
-                    "--connect-timeout",
-                    "20",
-                    "--max-time",
-                    "1800",
-                    "-o",
-                    str(path),
-                    url,
-                ],
-                check=True,
-            )
+            runtime.fetch(path, url, name)
             path.replace(folder / name)
 
 
 def fusion_main():
     os.environ["OMP_NUM_THREADS"] = "1"
+    try:
+        runtime.configure()
+    except Exception as e:
+        raise RuntimeError("CUDA provider initialization failed") from e
     from facefusion import core, download
+
+    runtime.watch()
 
     download.conditional_download = fusion_download
     core.cli()
@@ -112,36 +101,8 @@ def fusion_setup(job, base=ROOT):
         home.parent.mkdir(exist_ok=True, parents=True)
         with tempfile.TemporaryDirectory(dir=home.parent) as temp:
             archive = Path(temp) / "source.zip"
-            curl = (
-                str(Path(os.environ["SystemRoot"]) / "System32" / "curl.exe")
-                if os.name == "nt"
-                else "curl"
-            )
-            job.check()
-            with subprocess.Popen(
-                [
-                    curl,
-                    "-q",
-                    "-fsSL",
-                    "--max-time",
-                    "120",
-                    "--retry",
-                    "2",
-                    FUSION_URL,
-                    "-o",
-                    str(archive),
-                ],
-                creationflags=FLAGS,
-            ) as p:
-                job.process = p
-                try:
-                    if job.stop.is_set():
-                        p.kill()
-                    rc = p.wait()
-                finally:
-                    job.process = None
-            job.check()
-            if rc or hashlib.sha256(archive.read_bytes()).hexdigest() != FUSION_SHA:
+            runtime.fetch(archive, FUSION_URL, "FaceFusion", job=job)
+            if hashlib.sha256(archive.read_bytes()).hexdigest() != FUSION_SHA:
                 raise ValueError(
                     "Cannot download or verify FaceFusion. Check your internet connection and retry."
                 )
@@ -178,8 +139,6 @@ def fusion_setup(job, base=ROOT):
 
 
 def swap_copy(job):
-    from engine import probe
-
     photo = Path(job.o["swap"]).resolve()
     target = job.target.resolve()
     dest = target.with_name(target.stem + "-faceswap.mp4")
@@ -187,13 +146,45 @@ def swap_copy(job):
         raise ValueError(f"Already exists: {dest}")
     job.check()
     command, home, env = fusion_setup(job)
-    job.report(99, "Face swap • preparing models and processing on CPU…")
+    cache, backend = runtime.prepare(job)
+    try:
+        return swap_attempt(
+            job, command, home, env.copy(), cache, backend, photo, target, dest
+        )
+    except GPUFailure as error:
+        logging.warning("CUDA failed: %s", error)
+        job.check()
+        return swap_attempt(
+            job,
+            command,
+            home,
+            env.copy(),
+            None,
+            "CPU • CUDA runtime failed",
+            photo,
+            target,
+            dest,
+        )
+
+
+class GPUFailure(Exception):
+    pass
+
+
+def swap_attempt(job, command, home, env, cache, backend, photo, target, dest):
+    from engine import probe
+
+    env.pop("CM_CUDA_DIR", None)
+    if cache:
+        env["CM_CUDA_DIR"] = str(cache)
+    env["CM_DOWNLOAD_SECONDS"] = str(getattr(job, "download_seconds", 0))
+    job.report(0, backend + " • starting FaceFusion")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         output = Path(tmp) / "swap.mp4"
         args = [
             *command,
             "--execution-providers",
-            "cpu",
+            "cuda" if cache else "cpu",
             "--output-video-encoder",
             "libx264",
             "-s",
@@ -214,7 +205,7 @@ def swap_copy(job):
             str(Path(tmp) / "jobs"),
         ]
         with (
-            tempfile.TemporaryFile() as logs,
+            (Path(tmp) / "progress.log").open("w+b") as logs,
             subprocess.Popen(
                 args,
                 cwd=home,
@@ -224,20 +215,41 @@ def swap_copy(job):
                 creationflags=FLAGS,
             ) as proc,
         ):
-            job.process = proc
-            try:
-                if job.stop.is_set():
-                    proc.kill()
-                code = proc.wait()
-            finally:
-                job.process = None
+            code = runtime.monitor(job, proc, Path(logs.name), backend)
             job.check()
             if code or not output.is_file():
-                logs.seek(max(0, logs.tell() - 500))
-                raise ValueError(
-                    "FaceFusion stopped. Check internet access for model downloads and use a clear single face. "
-                    + logs.read().decode(errors="replace")
-                )
+                logs.seek(max(0, logs.tell() - 8192))
+                tail = logs.read().decode(errors="replace")
+                if "CM_CONTENT_STOP" in tail:
+                    raise ValueError(
+                        "FaceFusion stopped because its content filter flagged explicit material. No face swap was saved."
+                    )
+                if "no source face" in tail.lower():
+                    raise ValueError(
+                        "No face detected in the source photo. Choose a clear portrait."
+                    )
+                if cache and (
+                    code < 0
+                    or code > 255
+                    or any(
+                        x in tail.lower()
+                        for x in [
+                            "cudaerror",
+                            "cuda failure",
+                            "cuda provider",
+                            "cudnn",
+                            "cublas",
+                            "cudaexecutionprovider",
+                            "dll load failed",
+                            "winerror",
+                            "onnxruntimeerror",
+                            "stopiteration",
+                            "out of memory",
+                        ]
+                    )
+                ):
+                    raise GPUFailure(tail[-600:])
+                raise ValueError("FaceFusion stopped. " + tail[-450:])
         _, audio, duration = probe(target)
         _, new_audio, new_duration = probe(output)
         if abs(new_duration - duration) > 0.25 or (audio and not new_audio):

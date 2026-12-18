@@ -128,6 +128,74 @@ class Tests(unittest.TestCase):
         with patch("effects.subprocess.Popen", side_effect=AssertionError):
             self.assertEqual(effects.fusion_setup(job)[0], args)
 
+    def test_download_progress(self):
+        import fusion_runtime as runtime
+        from unittest.mock import patch
+
+        n, text = runtime.transfer_label("test", 1000000, 4000000, 5, 65)
+        self.assertEqual(n, 25)
+        for part in ["01:10 total", "00:05 file", "0.2 MB/s", "ETA 00:15"]:
+            self.assertIn(part, text)
+        self.assertIn("unknown size", runtime.transfer_label("test", 1, 0, 1, 1)[1])
+        with (
+            patch.object(runtime, "device", return_value="GPU"),
+            patch.object(runtime, "install", side_effect=OSError("test")),
+        ):
+            self.assertIsNone(runtime.prepare(None)[0])
+
+    def test_fusion_fallback(self):
+        import effects
+        from unittest.mock import patch
+
+        job = Export(
+            [], self.dir / "kept2.mp4", dict(swap="photo.jpg"), lambda *_: None
+        )
+        with (
+            patch("effects.fusion_setup", return_value=([], self.dir, {})),
+            patch("effects.runtime.prepare", return_value=(self.dir, "RTX")),
+            patch(
+                "effects.swap_attempt",
+                side_effect=[effects.GPUFailure("CUDA failed"), "cpu result"],
+            ) as attempt,
+        ):
+            self.assertEqual(effects.swap_copy(job), "cpu result")
+            self.assertIsNone(attempt.call_args.args[4])
+        with (
+            patch("effects.fusion_setup", return_value=([], self.dir, {})),
+            patch("effects.runtime.prepare", return_value=(self.dir, "RTX")),
+            patch(
+                "effects.swap_attempt", side_effect=ValueError("Content filter")
+            ) as attempt,
+        ):
+            with self.assertRaises(ValueError):
+                effects.swap_copy(job)
+            self.assertEqual(attempt.call_count, 1)
+
+    def test_fusion_filter_message(self):
+        import effects, sys
+
+        events = []
+        job = Export(
+            [],
+            self.dir / "saved.mp4",
+            dict(swap="photo.jpg"),
+            lambda n, msg: events.append(msg),
+        )
+        code = "print('CMSTATUS 50 Content analysis');print('CM_CONTENT_STOP');exit(1)"
+        with self.assertRaisesRegex(ValueError, "content filter"):
+            effects.swap_attempt(
+                job,
+                [sys.executable, "-c", code],
+                self.dir,
+                os.environ.copy(),
+                None,
+                "CPU",
+                self.a,
+                job.target,
+                self.dir / "not-created.mp4",
+            )
+        self.assertIn("Content analysis", events[-1])
+
     def test_swap_copy(self):
         import effects, shutil
         from unittest.mock import patch
@@ -159,6 +227,7 @@ class Tests(unittest.TestCase):
                     os.environ,
                 ),
             ),
+            patch("effects.runtime.device", return_value=None),
             patch("effects.subprocess.Popen", side_effect=fake),
         ):
             copy = effects.swap_copy(job)
