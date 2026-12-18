@@ -1,6 +1,26 @@
-# Compilation Maker • 0.6 • Windows x64 preview
+# Compilation Maker 0.7 • Windows x64
 
-Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
+Extract the full ZIP to a writable folder and double-click CompilationMaker.exe. Keep ai, models, runtime and src together. The unsigned application works offline. Save a .cmaker project before moving from an older version, then open it here.
+
+## Find clips quickly
+
+Click the video to pause or play. Right-click skips. Use Activity to analyze the current video. Warm colors indicate louder audio or more movement. Orange marks indicate probable cuts and blue bars show saved clips. Next scene jumps to the following cut after analysis. Skip quiet jumps over low-motion, low-volume stretches in source review. It does not change saved clips. Timeline zoom goes up to 16× around the playhead.
+
+Open AI tools for these actions.
+
+* Auto Pilot scores moments locally with CLIP, motion and audio. Set target duration, source range length, per-video limit, motion and audio weights, optional duplicate filtering, shuffle, slow-motion probability, transition and version count. Accept the summary to replace the queue, then preview and edit. Ctrl+Z restores the previous queue. The target is a maximum before overlap and frame rounding. Too few distinct moments can produce a shorter result. Versions are project files, not rendered videos.
+* Find highlights ranks moments in the current video. Visual search scans imported videos. Use short English descriptions such as “people dancing under blue lights”. Both functions sample images roughly every two seconds. Results are suggestions. Indexing uses the CPU and can take time on a large folder. Keep data/index to reuse results or delete it with the app closed.
+* Check queue for duplicates compares three frames per clip and selects possible repeats for manual review. Similarity scores are not probabilities. Nothing is deleted automatically.
+* Save shuffled project variants creates separate .cmaker files in a new folder. There can be fewer than requested when few distinct orders are possible.
+* Speed ramp turns each selected range of at least 0.7 s into seven editable steps from 1× down to 0.25× and back. Use hard cuts. Ctrl+Z reverses this as one edit.
+
+Use Ctrl-click or Shift-click in the queue for multiple clips. Remove, Duplicate, Slow motion and Bulk edit A/B support multi-selection. In Bulk edit choose Selected clips.
+
+## Optional export processing
+
+* Smart crop fills 16:9 using the center of motion. It can follow camera movement and does not identify a specific person. Check framing before exporting a large queue.
+* RIFE 4.6 creates intermediate frames when a slowed clip needs more output frames than the source contains. Real-ESRGAN x4plus enhances sources lower than the target height before final scaling. Both require a working Vulkan driver and use temporary PNGs for the active clip. They are off by default. Start with a short clip and leave plenty of free disk space. Upscaling a long HD source can consume tens of gigabytes. Turn the options off if the driver or free space is insufficient.
+* Beat Sync replaces the original audio with a local music file. It shortens cuts to nearby detected attacks, if available, using hard cuts. It leaves the queue unchanged. Pick music at least as long as your compilation. Short tracks are padded with silence. Preview plays the original clip audio and does not simulate export processing.
 
 ## Review
  
@@ -43,6 +63,16 @@ Application source and tests are in src. The GitHub workflow in .github/workflow
 * https://ffmpeg.org/releases/
 * https://github.com/joerithemen-wav/compilation-maker
 
-## Validation
 
-Linux offscreen tests use synthetic sources, including 350 hard links, rapid navigation, marker shortcuts, undo/redo, editing, reload, missing and corrupt files, export cancellation, CPU fallback, mixed orientations and frame rates, silent clips, crossfades, copy mode and 60-clip output. Duration comparisons do not verify lip sync or long 4K sessions. No successful Windows test is asserted here.
+## Offline AI components
+
+Rebuild instructions and pinned hashes are in src/package_ai.py and .github/workflows/windows.yml. The build downloads assets. Running the application does not. The portable package also includes NumPy, ONNX Runtime and Hugging Face Tokenizers. See their licensing notices under runtime. The AI executables and models come from these projects.
+
+* https://huggingface.co/Xenova/clip-vit-base-patch32
+* https://github.com/openai/CLIP
+* https://github.com/nihui/rife-ncnn-vulkan/releases/tag/20221029
+* https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0
+
+## Testing
+
+The synthetic source suite in src/test_app.py checks playback controls, bulk edits, saving, recovery, motion analysis, multiple selection, beat sync, CLIP search, duplicate detection, Auto Pilot, cancellation, mixed video exports, silent sources and audio duration. Automated checks do not certify GPU acceleration, subjective quality or performance on long 4K videos.
