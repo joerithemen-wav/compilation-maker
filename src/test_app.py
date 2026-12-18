@@ -171,7 +171,7 @@ with tempfile.TemporaryDirectory() as tmp:
         cmd = args.copy()
         cmd[cmd.index("-c") + 1] = script
         check = subprocess.run(cmd, cwd=home, env=env, capture_output=True, timeout=90)
-        print(check.stdout.decode(errors="replace")[-1400:])
+        print(check.stdout[-1400:], check.stderr[-1200:], flush=True)
         self.assertEqual(check.returncode, 0, check.stderr[-1400:])
         with patch("effects.subprocess.Popen", side_effect=AssertionError):
             self.assertEqual(effects.fusion_setup(job)[0], args)
@@ -746,6 +746,14 @@ with tempfile.TemporaryDirectory() as tmp:
         self.assertEqual(w.player.activeAudioTrack(), 0)
         QTest.mouseClick(w.video, app.Qt.LeftButton)
         self.assertTrue(wait(w.player.isPlaying))
+        self.assertTrue(
+            wait(
+                lambda: (
+                    w.video.videoSink().videoFrame().isValid()
+                    and w.player.position() > 0
+                )
+            )
+        )
         QTest.mouseClick(w.video, app.Qt.LeftButton)
         self.assertFalse(w.player.isPlaying())
 
@@ -755,6 +763,7 @@ with tempfile.TemporaryDirectory() as tmp:
             frame = w.video.videoSink().videoFrame()
             return frame.isValid() and frame.startTime() <= ms * 1000 <= frame.endTime()
 
+        QTest.qWait(100)
         w.player.setPosition(400)
         self.assertTrue(wait(lambda: decoded(400)))
         QTest.qWait(80)
