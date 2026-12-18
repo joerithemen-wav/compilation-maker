@@ -1,4 +1,4 @@
-# Compilation Maker • 0.5 • Windows x64 preview
+# Compilation Maker • 0.6 • Windows x64 preview
 
 Extract the entire ZIP into a writable local folder and double-click CompilationMaker.exe. Keep the runtime and src folders beside the launcher. No installation or network connection is needed. This build is unsigned. Windows launch, hardware acceleration and real-time playback on an RTX 4080 still need confirmation.
 
@@ -25,6 +25,8 @@ Ctrl+S asks for a filename once and then saves the project directly. Ctrl+Shift+
 Save creates a .cmaker project containing absolute paths and times. Recovery automatically reopens the most recent session from data/recovery.json. Save before starting or opening another project. Relink source locates missing media one at a time. Use only one instance per extracted folder. The data folder holds recovery data, recent paths, debug.log and cached stills. Close the app before clearing this folder. Save a separate project first. Do not share the data folder with others.
 
 ## Export
+ 
+Select a queue entry and click Slow motion. Pick 0.75×, 0.5× or 0.25× for that clip or the entire queue. Choose 1× to reset. The queue preview uses the saved speed. The player speed control only affects source review. Export stretches audio with pitch preservation and repeats frames where needed. A/B and bulk edits use source time. Queue duration includes speed changes before transition overlaps.
 
 Choose a new output filename. Existing files are protected. Balanced, 1080p and 30 fps are the defaults. The output is 16:9 with padding for other aspect ratios, stereo AAC and H.264 or H.265. Missing audio becomes silence. NVIDIA encoding retries on CPU if encoding fails. Fast attempts stream copy on matching whole clips with compatible AAC and no effects. Trimmed ranges use re-encoding and are rounded to the output frame grid. Audio fades and short crossfades are optional. Crossfades shorten the final duration. Normalization uses a single pass per input range. Allow free disk space for temporary encoded video, uncompressed stereo audio and the final output. Cancellation cleans up temporary output after the active process stops. A running source probe may take up to 20 seconds to finish.
 

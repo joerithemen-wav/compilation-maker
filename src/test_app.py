@@ -19,6 +19,31 @@ def wait(predicate):
 
 
 class Tests(unittest.TestCase):
+    def setUp(self):
+        import faulthandler
+        from unittest.mock import patch
+
+        faulthandler.dump_traceback_later(120, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        warnings = patch.object(
+            app.QMessageBox,
+            "warning",
+            side_effect=lambda _, title, msg: self.fail(str(msg)),
+        )
+        warnings.start()
+        self.addCleanup(warnings.stop)
+        self.addCleanup(self.release_players)
+
+    def release_players(self):
+        # Windows keeps media locked while a decoder or thumbnail worker owns it.
+        for w in qt.topLevelWidgets():
+            if isinstance(w, app.Window):
+                w.close()
+                w.player.setSource(app.QUrl())
+                for pool in (w.pool, w.scanner, w.wave_pool):
+                    pool.shutdown(wait=True, cancel_futures=True)
+        qt.processEvents()
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -159,6 +184,73 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(raw), 180)
         for i in range(60):
             self.assertGreater(raw[3 * i + (0 if i < 30 else 2)], 200)
+
+    def test_slow(self):
+        app.AUTO.unlink(missing_ok=True)
+        w = app.Window()
+        w.show()
+        w.imported(w.epoch, [self.a, self.b])
+        self.assertTrue(wait(lambda: w.duration > 0))
+        w.clips = self.clips.copy()
+        w.redraw()
+        w.change_rate(0, 0.5)
+        self.assertEqual(app.playback_ms(w.clips[0]), 3200)
+        self.assertEqual(app.playback_ms(w.clips[1]), 2000)
+        w.history(False)
+        self.assertEqual(app.clip_rate(w.clips[0]), 1)
+        w.history(True)
+        w.preview(True)
+        self.assertTrue(wait(lambda: w.duration > 0))
+        self.assertAlmostEqual(w.player.playbackRate(), 0.5)
+        w.resume()
+        w.change_rate(1, 0.25, True)
+        path = self.dir / "slomo.cmaker"
+        w.write_project(path)
+        w.open_project(path)
+        self.assertEqual([app.clip_rate(c) for c in w.clips], [0.25, 0.25])
+        w.close()
+        for rate in [0.75, 0.5, 0.25]:
+            dest = self.dir / f"slow{rate}.mp4"
+            clips = [
+                app.Clip([self.a, 300, 1200], None, rate),
+                app.Clip([self.b, 200, 1200]),
+            ]
+            cross = rate == 0.5
+            Export(
+                clips,
+                dest,
+                dict(self.opts, normalize=False, fade=False, cross=cross, gpu=False),
+                lambda *_: None,
+            ).export()
+            v, a, d = probe(str(dest))
+            self.assertAlmostEqual(
+                d, 0.9 / rate + 1 - (7 / 30 if cross else 0), delta=0.06
+            )
+            self.assertLess(abs(float(a["duration"]) - float(v["duration"])), 0.05)
+            import array
+
+            raw = subprocess.check_output(
+                [
+                    tool("ffmpeg"),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(dest),
+                    "-t",
+                    "1",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "8000",
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ]
+            )
+            pcm = array.array("h", raw)
+            self.assertAlmostEqual(
+                sum(x <= 0 < y for x, y in zip(pcm, pcm[1:])), 440, delta=8
+            )
 
     def test_quick(self):
         app.AUTO.unlink(missing_ok=True)

@@ -183,6 +183,8 @@ class Export:
             self.publish(self.out)
 
     def copy_possible(self):
+        if any(getattr(c, "rate", 1) != 1 for c in self.clips):
+            return False
         o = self.o
         if o["preset"] != "Fast" or any(o[k] for k in ("fade", "normalize", "cross")):
             return False
@@ -230,7 +232,11 @@ class Export:
         fps = o["fps"]
         h = o["height"]
         w = h * 16 // 9
-        sizes = [max(1, round((b - a) * fps / 1000)) for _, a, b in self.clips]
+        rates = [getattr(c, "rate", 1) for c in self.clips]
+        sizes = [
+            max(1, round((b - a) * fps / (1000 * rate)))
+            for (_, a, b), rate in zip(self.clips, rates)
+        ]
         overlaps = [
             min(int(o.get("overlap", 0.25) * fps), a // 3, b // 3) if o["cross"] else 0
             for a, b in zip(sizes, sizes[1:])
@@ -252,12 +258,13 @@ class Export:
                 path, a, b = self.clips[j]
                 v, s, _ = self.meta[path]
                 d = frames / fps
+                rate = rates[j]
                 args.extend(
                     [
                         "-ss",
-                        str(a / 1000 + skip / fps),
+                        str(a / 1000 + skip * rate / fps),
                         "-t",
-                        str(d),
+                        str(d * rate),
                         "-protocol_whitelist",
                         "file",
                         "-i",
@@ -265,13 +272,17 @@ class Export:
                     ]
                 )
                 filters.append(
-                    f"[{k}:{v['index']}]setpts=PTS-STARTPTS,scale=w='if(gt(dar,{w}/{h}),{w},max(2,trunc({h}*dar/2)*2))':h='if(gt(dar,{w}/{h}),max(2,trunc({w}/dar/2)*2),{h})',setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},format=yuv420p,settb=1/{fps},setpts=N,fps={fps}[v{k}]"
+                    f"[{k}:{v['index']}]settb=AVTB,setpts=(PTS-STARTPTS)/{rate},scale=w='if(gt(dar,{w}/{h}),{w},max(2,trunc({h}*dar/2)*2))':h='if(gt(dar,{w}/{h}),max(2,trunc({w}/dar/2)*2),{h})',setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},format=yuv420p,settb=1/{fps},setpts=N,fps={fps}[v{k}]"
                 )
                 af = (
                     f"[{k}:{s['index']}]aresample=48000:async=1:first_pts=0"
                     if s
                     else "anullsrc=r=48000:cl=stereo"
                 )
+                if s and rate != 1:
+                    af += (
+                        ",atempo=0.5,atempo=0.5" if rate == 0.25 else f",atempo={rate}"
+                    )
                 if o["normalize"] and s:
                     af += ",loudnorm=I=-16:TP=-1.5:LRA=11"
                 af += f",aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=end_sample={round(d * 48000)},asetpts=N/SR/TB"

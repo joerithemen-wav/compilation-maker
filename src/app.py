@@ -223,13 +223,25 @@ def find_motion(path, start, valid):
     return -1
 
 
+RATES = (1.0, 0.75, 0.5, 0.25)
+
+
+def clip_rate(c):
+    return getattr(c, "rate", 1.0)
+
+
+def playback_ms(c):
+    return round((c[2] - c[1]) / clip_rate(c))
+
+
 class Clip(list):
-    def __init__(self, values, anchor=None):
+    def __init__(self, values, anchor=None, rate=1.0):
+        self.rate = rate
         super().__init__(values)
         self.anchor = anchor
 
     def copy(self):
-        return Clip(self, self.anchor)
+        return Clip(self, self.anchor, self.rate)
 
 
 class Events(QObject):
@@ -429,7 +441,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.5")
+        self.setWindowTitle("Compilation Maker 0.6")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.events = Events()
@@ -582,6 +594,7 @@ class Window(QWidget):
         )
         right.addWidget(self.queue, 1)
         right.addWidget(self.total)
+        right.addWidget(button("Slow motion", self.slow_dialog))
         right.addWidget(button("Bulk edit A/B", self.bulk_dialog))
         row(
             right,
@@ -927,6 +940,12 @@ class Window(QWidget):
         self.strip.pics.clear()
         self.strip.update()
         self.mode = mode
+        self.speed.setEnabled(mode == "review")
+        self.player.setPlaybackRate(
+            [0.5, 1, 1.5, 2, 4][self.speed.currentIndex()]
+            if mode == "review"
+            else clip_rate(self.clips[self.selected])
+        )
         self.quick.setVisible(mode == "review")
         self.path = path
         self.heading()
@@ -1227,7 +1246,8 @@ class Window(QWidget):
             label
             + "\n"
             + ("Auto   " if getattr(clip, "anchor", None) else "")
-            + stamp(b - a)
+            + stamp(playback_ms(clip))
+            + (f"   {clip_rate(clip):g}×" if clip_rate(clip) != 1 else "")
         )
         item.setToolTip(path + "\n" + stamp(a) + "  →  " + stamp(b))
         item.setSizeHint(QSize(250, 56))
@@ -1237,7 +1257,7 @@ class Window(QWidget):
 
     def summary(self):
         self.total.setText(
-            f"{len(self.clips)} clips     {stamp(sum(b - a for _, a, b in self.clips))}"
+            f"{len(self.clips)} clips     {stamp(sum(playback_ms(c) for c in self.clips))}"
         )
 
     def redraw(self, index=0):
@@ -1270,6 +1290,40 @@ class Window(QWidget):
 
     def duplicate(self):
         self.modify(lambda i: self.clips.insert(i, self.clips[i].copy()))
+
+    def slow_dialog(self):
+        i = self.queue.currentRow()
+        if i < 0:
+            return self.status.setText("Select a queued clip first.")
+        if self.mode == "edit":
+            return self.status.setText("Update the clip or return to review first.")
+        self.player.pause()
+        d = QDialog(self)
+        d.setWindowTitle("Slow motion")
+        form = QFormLayout(d)
+        scope = combo([f"Selected clip {i + 1}", "All clips"])
+        speed = combo(
+            ["1×   Normal", "0.75×", "0.5×", "0.25×"],
+            RATES.index(clip_rate(self.clips[i])),
+        )
+        form.addRow("Apply to", scope)
+        form.addRow("Speed", speed)
+        form.addRow(QLabel("Applies to queue preview and export."))
+        if confirm(d, form):
+            self.change_rate(i, RATES[speed.currentIndex()], scope.currentIndex() == 1)
+
+    def change_rate(self, index, rate, all_clips=False):
+        if rate not in RATES:
+            return
+        if self.mode != "review":
+            self.resume()
+        self.checkpoint()
+        for i, c in enumerate(self.clips):
+            if all_clips or index == i:
+                self.clips[i] = Clip(c, getattr(c, "anchor", None), rate)
+        self.redraw(index)
+        self.autosave()
+        self.status.setText(f"Clip speed saved in queue   {rate:g}×")
 
     def bulk_dialog(self):
         if not self.clips:
@@ -1354,7 +1408,7 @@ class Window(QWidget):
             )
             stop = min(end, start + size)
             if (start, stop) != (a, b):
-                updated[i] = Clip([path, start, stop], anchor)
+                updated[i] = Clip([path, start, stop], anchor, clip_rate(c))
                 changed += 1
         if changed:
             if self.mode == "preview":
@@ -1396,7 +1450,9 @@ class Window(QWidget):
         if self.mode != "edit" or not self.duration:
             return
         self.checkpoint()
-        self.clips[self.selected] = [self.path, self.a, self.b]
+        self.clips[self.selected] = Clip(
+            [self.path, self.a, self.b], None, clip_rate(self.clips[self.selected])
+        )
         self.redraw(self.selected)
         self.resume()
         self.autosave()
@@ -1408,6 +1464,7 @@ class Window(QWidget):
             files=self.fileset,
             index=self.index,
             clips=self.clips,
+            rates=[clip_rate(c) for c in self.clips],
             anchors=[getattr(c, "anchor", None) for c in self.clips],
             states=self.states,
             done=self.done,
@@ -1519,7 +1576,16 @@ class Window(QWidget):
                     or anchor[1] < 0
                 ):
                     raise ValueError("Invalid anchor")
-            clips = [Clip(c, anchor) for c, anchor in zip(clips, anchors)]
+            rates = obj.get("rates", [1.0] * len(clips))
+            if (
+                not isinstance(rates, list)
+                or len(rates) != len(clips)
+                or any(type(r) not in (int, float) or r not in RATES for r in rates)
+            ):
+                raise ValueError("Invalid clip speed")
+            clips = [
+                Clip(c, anchor, rate) for c, anchor, rate in zip(clips, anchors, rates)
+            ]
             self.reset()
             target = Path(obj.get("saved_path") or "") if p == AUTO else p
             if (
@@ -1560,7 +1626,9 @@ class Window(QWidget):
         if old in self.states:
             self.states[new] = self.states.pop(old)
         self.clips = [
-            Clip([new, c[1], c[2]], getattr(c, "anchor", None)) if c[0] == old else c
+            Clip([new, c[1], c[2]], getattr(c, "anchor", None), clip_rate(c))
+            if c[0] == old
+            else c
             for c in self.clips
         ]
         self.lengths.pop(old, None)
