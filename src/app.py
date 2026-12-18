@@ -3,6 +3,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import subprocess, time, tempfile
 import analysis_tools
+import moments
 import numpy as np
 from engine import probe, FLAGS, ROOT, Export, Cancelled, run, tool
 
@@ -526,7 +527,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.7")
+        self.setWindowTitle("Compilation Maker 0.8")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.analysis_stop = threading.Event()
@@ -926,6 +927,7 @@ class Window(QWidget):
         self.project_path = None
         self.lengths = {}
         self.current_anchor = None
+        self.matches = []
         self.fileset = []
         self.index = 0
         self.clips = []
@@ -1535,6 +1537,8 @@ class Window(QWidget):
         menu = QMenu(self)
         for label, fn in [
             ("Auto Pilot", self.autopilot),
+            ("Cumshot finder", self.find_moments),
+            *([("Last matches", self.review_matches)] if self.matches else []),
             ("Find highlights in this video", lambda: self.search(True)),
             ("Search videos by description", lambda: self.search(False)),
             ("Check queue for duplicates", self.check_duplicates),
@@ -1543,6 +1547,131 @@ class Window(QWidget):
         ]:
             menu.addAction(label, fn)
         menu.exec(self.cursor().pos())
+
+    def find_moments(self):
+        if not self.path:
+            return
+        d = QDialog(self)
+        d.setWindowTitle("Cumshot finder • Stashtag")
+        form = QFormLayout(d)
+        source = combo(["Current video", "All imported videos"])
+        tail = combo(
+            [
+                "Full video",
+                "Last 30 seconds",
+                "Last minute",
+                "Last 3 minutes",
+                "Last 5 minutes",
+            ]
+        )
+        fps = combo(["1 frame/s", "2 frames/s", "4 frames/s"], 1)
+        form.addRow("Source", source)
+        form.addRow("Scan range", tail)
+        form.addRow("Sampling", fps)
+        fields = {}
+        for key, label, default, maximum, step in [
+            ("threshold", "Minimum score", 0.4, 0.99, 0.05),
+            ("minimum", "Minimum match (s)", 0.5, 30, 0.25),
+            ("gap", "Merge gaps up to (s)", 1, 30, 0.25),
+            ("before", "Seconds before", 3, 120, 0.5),
+            ("after", "Seconds after", 2, 120, 0.5),
+        ]:
+            field = QDoubleSpinBox()
+            field.setRange(0.01 if key == "threshold" else 0, maximum)
+            field.setSingleStep(step)
+            field.setValue(default)
+            fields[key] = field
+            form.addRow(label, field)
+        form.addRow(
+            QLabel(
+                "Local CPU scan • scores are suggestions, not certainty.\nHigher thresholds return fewer candidates."
+            )
+        )
+        if not confirm(d, form):
+            return
+        if not moments.MODEL.is_file():
+            if (
+                QMessageBox.question(
+                    self,
+                    "Download Stashtag?",
+                    "Download the optional 352 MB ONNX model from Hugging Face (cc1234/stashtag_onnx)? Only the model is downloaded. Videos stay local. Future scans work offline.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                != QMessageBox.Yes
+            ):
+                return
+            if not self.task("Downloading Stashtag", moments.install):
+                return
+        opts = {k: round(v.value() * 1000) for k, v in fields.items()}
+        opts.update(
+            threshold=fields["threshold"].value(),
+            fps=[1, 2, 4][fps.currentIndex()],
+            tail=[0, 30000, 60000, 180000, 300000][tail.currentIndex()],
+        )
+        paths = self.fileset.copy() if source.currentIndex() else [self.path]
+        result = self.task(
+            "Scan progress (%)",
+            lambda stop, progress: moments.scan(paths, opts, stop, progress),
+        )
+        if not result:
+            return
+        self.matches, failed = result
+        if not self.matches:
+            return QMessageBox.information(
+                self,
+                "Scan complete",
+                f"No matches at this score. Skipped files: {len(failed)}. Try a lower threshold or more frames per second.",
+            )
+        self.review_matches(len(failed))
+
+    def review_matches(self, failed=0):
+        d = QDialog(self)
+        d.setWindowTitle("Review matches")
+        layout = QVBoxLayout(d)
+        layout.addWidget(
+            QLabel(
+                f"{len(self.matches)} candidates • {failed} skipped files • Ctrl / Shift to select"
+            )
+        )
+        items = QListWidget()
+        items.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        for score, path, t, a, b in self.matches:
+            items.addItem(
+                f"{score:.3f}    {stamp(t)}    {Path(path).name}    [{stamp(a)} – {stamp(b)}]"
+            )
+        items.setCurrentRow(0)
+        items.itemDoubleClicked.connect(lambda *_: d.accept())
+        layout.addWidget(items)
+        row(
+            layout,
+            button("Close", d.reject),
+            None,
+            button("Jump to match", d.accept),
+            button("Add selected", lambda: d.done(2), True),
+        )
+        d.resize(710, 410)
+        action = d.exec()
+        if action == 1 and items.currentRow() >= 0:
+            _, path, t, a, b = self.matches[items.currentRow()]
+            self.remember()
+            self.index = self.fileset.index(path)
+            self.done = False
+            self.load(path, "review", [a, a, b])
+        elif action == 2:
+            selected = [
+                self.matches[i.row()]
+                for i in sorted(items.selectedIndexes(), key=lambda i: i.row())
+            ]
+            seen = {tuple(c) for c in self.clips}
+            extra = []
+            for _, p, t, a, b in selected:
+                if (p, a, b) not in seen:
+                    extra.append(Clip([p, a, b], ("center", t)))
+                    seen.add((p, a, b))
+            if extra:
+                self.replace_queue(self.clips + extra, len(self.clips))
+            self.status.setText(f"{len(extra)} ranges added. Existing ranges kept.")
 
     def search(self, highlight):
         query = ""
@@ -2148,6 +2277,7 @@ class Window(QWidget):
         if not new:
             return
         self.remember()
+        self.matches = []
         self.fileset[self.fileset.index(old)] = new
         if old in self.states:
             self.states[new] = self.states.pop(old)

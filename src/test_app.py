@@ -414,6 +414,68 @@ class Tests(unittest.TestCase):
         )
         self.assertEqual(ranked[0][1], colors[1])
 
+    def test_match_ranges(self):
+        import moments
+
+        hits = list(
+            moments.intervals(
+                [0, 0.6, 0.8, 0, 0.7, 0, 0, 0.95],
+                1000,
+                500,
+                5000,
+                0.4,
+                500,
+                500,
+                800,
+                400,
+            )
+        )
+        self.assertEqual(hits, [(0.8, 2000, 700, 3900), (0.95, 4500, 3700, 5000)])
+        self.assertFalse(
+            list(moments.intervals([0.5, 0, 0.6], 0, 250, 750, 0.4, 500, 0, 0, 0))
+        )
+        self.assertFalse(
+            list(moments.intervals([0.3, 0.1], 0, 250, 500, 0.4, 0, 0, 0, 0))
+        )
+        bad = self.dir / "invalid.onnx"
+        bad.write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            moments.verify(bad)
+
+    def test_match_queue(self):
+        import moments
+        from unittest.mock import patch
+
+        opts = dict(
+            fps=2, tail=1500, threshold=0.4, minimum=500, gap=0, before=500, after=500
+        )
+        stop = threading.Event()
+        with (
+            patch.object(moments, "model"),
+            patch.object(moments, "predict", side_effect=[0.1, 0.9, 0.1]) as predict,
+            patch.object(app.analysis_tools, "CACHE", self.dir),
+        ):
+            matches, failed = moments.scan([self.a], opts, stop, lambda *_: None)
+            self.assertFalse(failed)
+            self.assertEqual(matches[0][2:], (2000, 1500, 3000))
+            opts["threshold"] = 0.95
+            self.assertFalse(moments.scan([self.a], opts, stop, lambda *_: None)[0])
+            self.assertEqual(predict.call_count, 3)
+            stop.set()
+            with self.assertRaises(Cancelled):
+                moments.scan([self.a], opts, stop, lambda *_: None)
+        app.AUTO.unlink(missing_ok=True)
+        w = app.Window()
+        w.fileset = [self.a]
+        w.matches = matches
+        for _ in range(2):
+            app.QTimer.singleShot(30, lambda: qt.activeModalWidget().done(2))
+            w.review_matches()
+        self.assertEqual(w.clips, [[self.a, 1500, 3000]])
+        w.history(False)
+        self.assertFalse(w.clips)
+        w.close()
+
     def test_quick(self):
         app.AUTO.unlink(missing_ok=True)
         w = app.Window()

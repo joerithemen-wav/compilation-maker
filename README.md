@@ -1,6 +1,14 @@
-# Compilation Maker 0.7 • Windows x64
+# Compilation Maker 0.8 • Windows x64
 
-Extract the full ZIP to a writable folder and double-click CompilationMaker.exe. Keep ai, models, runtime and src together. The unsigned application works offline. Save a .cmaker project before moving from an older version, then open it here.
+Extract the full ZIP to a writable folder and double-click CompilationMaker.exe. Keep ai, models, runtime and src together. The core application works offline. The optional detector requires a one-time download. Save a .cmaker project before moving from an older version, then open it here.
+
+## Optional moment detection
+
+Import a video and choose AI tools > Cumshot finder. Pick the current file or all imported videos. The first run asks before downloading the 352 MB Stashtag model from Hugging Face. The model stays in models/stashtag_model.onnx. The download is checked against SHA-256. No video, image, path or prompt is sent. Scans run locally on CPU with ONNX Runtime. No Stash installation or account is required.
+
+Start with Last minute, 2 frames/s and a minimum score of 0.40. A score is a ranking signal, not a measured probability. For short events try 4 frames/s and a minimum match of 0.25 seconds. Results include three seconds before and two seconds after by default. Change these handles, the minimum duration and merge gap in the dialog. Jump to match loads the suggested A/B range from its start. Select multiple results with Ctrl or Shift and click Add selected. Ctrl+Z reverses the batch. AI tools > Last matches reopens the latest results during this session.
+
+Scores are cached in data/index. Close the app and clear that folder to remove them. Accuracy on real target footage has not been benchmarked. False positives and missed events are possible. The optional model is a separate third-party download from https://huggingface.co/spaces/cc1234/stashtag_onnx at revision 405e5142560cf62b40fff29bea25f7dd1a823e9f. See src/moments.py for the pinned URL and checksum.
 
 ## Find clips quickly
 
@@ -66,7 +74,7 @@ Application source and tests are in src. The GitHub workflow in .github/workflow
 
 ## Offline AI components
 
-Rebuild instructions and pinned hashes are in src/package_ai.py and .github/workflows/windows.yml. The build downloads assets. Running the application does not. The portable package also includes NumPy, ONNX Runtime and Hugging Face Tokenizers. See their licensing notices under runtime. The AI executables and models come from these projects.
+Rebuild instructions and pinned hashes are in src/package_ai.py and .github/workflows/windows.yml. The build downloads assets. The optional detector fetches its own model only after confirmation. The portable package also includes NumPy, ONNX Runtime and Hugging Face Tokenizers. See their licensing notices under runtime. The AI executables and models come from these projects.
 
 * https://huggingface.co/Xenova/clip-vit-base-patch32
 * https://github.com/openai/CLIP
