@@ -38,6 +38,9 @@ jobs:
           if ($p.HasExited -or !(Select-String -Quiet -Path win/data/debug.log -Pattern 'Window ready')) {throw 'Startup failed'}
           taskkill /F /T /PID $p.Id
       - name: Run packaged tests
+        env:
+          QT_FFMPEG_DECODING_HW_DEVICE_TYPES: ","
+          QT_OPENGL: software
         run: .\win\runtime\python.exe win/src/test_app.py
       - if: failure()
         run: if (Test-Path win/data/debug.log) { Get-Content win/data/debug.log -Tail 30 }
