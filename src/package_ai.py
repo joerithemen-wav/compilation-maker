@@ -88,7 +88,12 @@ for url, digest in [
                 and file.parent.name == "rife-v4.6"
             ):
                 dest = out / "ai/rife-v4.6" / file.name
-            elif file.name in ("realesrgan-x4plus.bin", "realesrgan-x4plus.param"):
+            elif file.name in (
+                "realesr-animevideov3-x2.bin",
+                "realesr-animevideov3-x2.param",
+                "realesrgan-x4plus.bin",
+                "realesrgan-x4plus.param",
+            ):
                 dest = out / "ai/models" / file.name
             else:
                 continue

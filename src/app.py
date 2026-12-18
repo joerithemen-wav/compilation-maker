@@ -527,7 +527,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.9")
+        self.setWindowTitle("Compilation Maker 0.10")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.analysis_stop = threading.Event()
@@ -2301,6 +2301,7 @@ class Window(QWidget):
         d = QDialog(self)
         d.setWindowTitle("Export compilation")
         f = QFormLayout(d)
+        f.setVerticalSpacing(4)
         preset = combo(["Fast", "Balanced", "High Quality"], 1)
         codec = combo(["H.264", "H.265"])
         height = combo(["720", "1080", "1440", "2160"], 1)
@@ -2328,11 +2329,23 @@ class Window(QWidget):
             ("crop", "Smart crop • follow motion (16:9)"),
             ("rife", "RIFE • smooth slow clips (Vulkan)"),
             ("restore", "Restore old clips (≤720p)"),
-            ("upscale", "Real-ESRGAN • upscale small sources (Vulkan)"),
+            ("swap", "Face swap • separate copy (external FaceFusion)"),
             ("sync", "Beat Sync • replace audio with music"),
         ]:
             checks[k] = QCheckBox(label)
             f.addRow(checks[k])
+        enhance = combo(
+            [
+                "Off",
+                "Fast • Lanczos",
+                "Balanced • AnimeVideo 2×",
+                "Ultra • Real-ESRGAN 4×",
+            ]
+        )
+        enhance.setToolTip(
+            "Fast cleans sources below 1080p without AI. Balanced uses a lighter animation model and may soften faces. Ultra uses x4plus. AI runs only when enlarging."
+        )
+        f.addRow("Enhancement", enhance)
         checks["restore"].setToolTip(
             "Reduce compression blocks and noise, then lightly sharpen before scaling. "
             "Applies to sources with a short side of 720 pixels or less. Requires re-encoding."
@@ -2376,6 +2389,7 @@ class Window(QWidget):
                 transition.currentIndex()
             ],
             overlap=float(length.currentText()),
+            upscale=[None, "fast", "balanced", "ultra"][enhance.currentIndex()],
             preset=preset.currentText(),
             height=int(height.currentText()),
             fps=int(fps.currentText()),
@@ -2397,6 +2411,29 @@ class Window(QWidget):
                 return
             clips = sync_clips(clips, points, options["fps"])
             options["music"] = music
+        if options["swap"]:
+            if (
+                QMessageBox.question(
+                    self,
+                    "FaceFusion • external installation required",
+                    "Use only with consent from everyone involved. FaceFusion processes the largest face in each frame, which can change between people. Use single-person clips only.\n\nSelect a trusted FaceFusion installation, its Python interpreter and a source photo. Models may download on first use. Continue?",
+                )
+                != QMessageBox.Yes
+            ):
+                return
+            files = []
+            for title, mask in [
+                ("Select FaceFusion script", "facefusion.py"),
+                ("Select Python from your FaceFusion environment", "python.exe"),
+                ("Select source photo", "*.png *.jpg *.jpeg"),
+            ]:
+                selected = QFileDialog.getOpenFileName(
+                    self, title, "", f"File ({mask})"
+                )[0]
+                if not selected:
+                    return
+                files.append(selected)
+            options["swap"] = files
         self.job = Export(clips, path, options, self.events.progress.emit)
         self.dialog = QProgressDialog("Checking sources…", "Cancel", 0, 100, self)
         self.dialog.setWindowTitle("Export")
@@ -2411,6 +2448,21 @@ class Window(QWidget):
         try:
             self.job.export()
             result = "Saved " + str(self.job.target)
+            if self.job.o.get("swap"):
+                from effects import swap_copy
+
+                try:
+                    result += " + " + swap_copy(self.job).name
+                except Cancelled:
+                    result += " • Face swap cancelled"
+                except Exception as error:
+                    logging.exception("FaceFusion failed")
+                    result = (
+                        "Export failed at FaceFusion. Original compilation saved at "
+                        + str(self.job.target)
+                        + "\n"
+                        + str(error)
+                    )
         except Cancelled:
             result = "Export cancelled"
         except Exception as e:

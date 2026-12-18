@@ -88,6 +88,64 @@ class Tests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_enhancement(self):
+        from effects import ai_mode
+        from unittest.mock import patch
+
+        out = self.dir / "fast-enhanced.mp4"
+        opts = dict(
+            self.opts,
+            gpu=False,
+            normalize=False,
+            fade=False,
+            height=360,
+            upscale="fast",
+        )
+        with patch("effects.process_frames", side_effect=AssertionError):
+            Export(self.clips, out, opts, lambda *_: None).export()
+        video, audio, duration = probe(out)
+        self.assertEqual(video["height"], 360)
+        self.assertTrue(audio)
+        self.assertAlmostEqual(duration, 3.6, delta=0.1)
+        opts.update(upscale="balanced", height=2160)
+        self.assertIsNone(ai_mode(opts, dict(width=1920, height=1080)))
+        self.assertEqual(ai_mode(opts, dict(width=1280, height=720)), "balanced")
+        opts.update(upscale="ultra")
+        self.assertEqual(ai_mode(opts, dict(width=1920, height=1080)), "ultra")
+
+    def test_swap_copy(self):
+        import effects, shutil
+        from unittest.mock import patch
+
+        target = self.dir / "kept.mp4"
+        shutil.copyfile(self.a, target)
+        original = target.read_bytes()
+        job = Export(
+            [],
+            target,
+            dict(swap=["facefusion.py", "python.exe", "photo.jpg"]),
+            lambda *_: None,
+        )
+        real = subprocess.Popen
+
+        def fake(args, **kw):
+            if args[0] != "python.exe":
+                return real(args, **kw)
+            self.assertEqual(args[2], "headless-run")
+            shutil.copyfile(args[args.index("-t") + 1], args[args.index("-o") + 1])
+            return real([tool("ffmpeg"), "-version"], stdout=subprocess.DEVNULL)
+
+        with patch("effects.subprocess.Popen", side_effect=fake):
+            copy = effects.swap_copy(job)
+            self.assertEqual(copy.read_bytes(), original)
+            with self.assertRaises(ValueError):
+                effects.swap_copy(job)
+            copy.unlink()
+        job.o["swap"][1] = str(self.dir / "missing.exe")
+        with self.assertRaises(OSError):
+            effects.swap_copy(job)
+        self.assertEqual(target.read_bytes(), original)
+
     def test_restore(self):
         import numpy as np
 

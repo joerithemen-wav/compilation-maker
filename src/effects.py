@@ -39,6 +39,99 @@ def executable(name):
     return str(exe)
 
 
+def ai_mode(options, video):
+    mode = options.get("upscale")
+    if mode == "balanced":
+        if (
+            min(video["height"], video["width"]) < 1080
+            and video["height"] < options["height"]
+            and video["width"] < round(options["height"] * 16 / 9)
+        ):
+            return "balanced"
+    elif mode in ("ultra", True) and video["height"] < options["height"]:
+        return "ultra"
+    return None
+
+
+def swap_copy(job):
+    from engine import probe
+
+    script, python, photo = map(Path, job.o["swap"])
+    target = job.target.resolve()
+    dest = target.with_name(target.stem + "-faceswap.mp4")
+    if dest.exists():
+        raise ValueError(f"Already exists: {dest}")
+    job.check()
+    job.report(99, "FaceFusion • creating separate copy…")
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        output = Path(tmp) / "swap.mp4"
+        args = [
+            str(python),
+            str(script),
+            "headless-run",
+            "-s",
+            str(photo),
+            "-t",
+            str(target),
+            "-o",
+            str(output),
+            "--processors",
+            "face_swapper",
+            "--face-selector-mode",
+            "one",
+            "--face-selector-order",
+            "large-small",
+            "--temp-path",
+            tmp,
+            "--jobs-path",
+            str(Path(tmp) / "jobs"),
+        ]
+        env = os.environ.copy()
+        env["PATH"] = os.pathsep.join(
+            [
+                str(python.parent),
+                str(python.parent / "Library" / "bin"),
+                str(ROOT),
+                env.get("PATH", ""),
+            ]
+        )
+        with (
+            tempfile.TemporaryFile() as logs,
+            subprocess.Popen(
+                args,
+                cwd=script.parent,
+                env=env,
+                stdout=logs,
+                stderr=logs,
+                creationflags=FLAGS,
+            ) as proc,
+        ):
+            job.process = proc
+            try:
+                if job.stop.is_set():
+                    proc.kill()
+                code = proc.wait()
+            finally:
+                job.process = None
+            job.check()
+            if code or not output.is_file():
+                logs.seek(max(0, logs.tell() - 500))
+                raise ValueError(
+                    "Check your FaceFusion installation and models. "
+                    + logs.read().decode(errors="replace")
+                )
+        _, audio, duration = probe(target)
+        _, new_audio, new_duration = probe(output)
+        if abs(new_duration - duration) > 0.25 or (audio and not new_audio):
+            raise ValueError("FaceFusion returned incomplete video or missing audio.")
+        job.check()
+        if os.name == "nt":
+            os.rename(output, dest)
+        else:
+            os.link(output, dest)
+    return dest
+
+
 def process_frames(job, path, start, duration, frames, rate, index, crop):
     root = job.tmp / ("ai" + str(index))
     if root.exists():
@@ -47,7 +140,7 @@ def process_frames(job, path, start, duration, frames, rate, index, crop):
     folder.mkdir(parents=True)
     job.report(job.stage, "Preparing frames • " + Path(path).name)
     v = job.meta[path][0]
-    upscale = job.o.get("upscale") and v["height"] < job.o["height"]
+    upscale = ai_mode(job.o, v)
     smooth = job.o.get("rife") and rate < 1
     vf = crop.rstrip(",") or "null"
     if not smooth:
@@ -123,16 +216,17 @@ def process_frames(job, path, start, duration, frames, rate, index, crop):
         )
         count = frames
     if upscale:
+        light = upscale == "balanced"
         stage(
-            "RealESRGAN",
+            "AnimeVideo 2x" if light else "RealESRGAN",
             [
                 "realesrgan-ncnn-vulkan",
                 "-m",
                 "models",
                 "-n",
-                "realesrgan-x4plus",
+                "realesr-animevideov3" if light else "realesrgan-x4plus",
                 "-s",
-                "4",
+                "2" if light else "4",
                 "-t",
                 "128",
                 "-j",

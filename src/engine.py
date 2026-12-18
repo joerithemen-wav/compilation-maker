@@ -261,7 +261,7 @@ class Export:
 
             def source(j, skip, frames, k):
                 nonlocal input_count
-                from effects import crop_filter, process_frames
+                from effects import crop_filter, process_frames, ai_mode
 
                 path, a, b = self.clips[j]
                 v, s, _ = self.meta[path]
@@ -271,7 +271,10 @@ class Export:
                 input_count += 1
                 start = a / 1000 + skip * rate / fps
                 crop = crop_filter(self, path, start, d * rate, w, h)
-                if o.get("restore") and min(v["width"], v["height"]) <= 720:
+                short = min(v["width"], v["height"])
+                fast = o.get("upscale") == "fast" and short < 1080
+                scaler = ":flags=lanczos" if fast else ""
+                if fast or (o.get("restore") and short <= 720):
                     # Clean the original block grid before crop, AI processing or scaling.
                     crop = (
                         "deblock=filter=weak:block=8:alpha=0.07:beta=0.045:gamma=0.045:delta=0.045,"
@@ -279,9 +282,7 @@ class Export:
                     )
                 vin = f"{base}:{v['index']}"
                 scale_time = rate
-                if (o.get("rife") and rate < 1) or (
-                    o.get("upscale") and v["height"] < h
-                ):
+                if (o.get("rife") and rate < 1) or (ai_mode(o, v)):
                     sequence, n = process_frames(
                         self, path, start, d * rate, frames, rate, k, crop
                     )
@@ -307,7 +308,7 @@ class Export:
                         ["-framerate", str(n / d), "-start_number", "1", "-i", sequence]
                     )
                 filters.append(
-                    f"[{vin}]{crop}settb=AVTB,setpts=(PTS-STARTPTS)/{scale_time},scale=w='if(gt(dar,{w}/{h}),{w},max(2,trunc({h}*dar/2)*2))':h='if(gt(dar,{w}/{h}),max(2,trunc({w}/dar/2)*2),{h})',setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},format=yuv420p,settb=1/{fps},setpts=N,fps={fps}[v{k}]"
+                    f"[{vin}]{crop}settb=AVTB,setpts=(PTS-STARTPTS)/{scale_time},scale=w='if(gt(dar,{w}/{h}),{w},max(2,trunc({h}*dar/2)*2))':h='if(gt(dar,{w}/{h}),max(2,trunc({w}/dar/2)*2),{h})'{scaler},setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},format=yuv420p,settb=1/{fps},setpts=N,fps={fps}[v{k}]"
                 )
                 af = (
                     f"[{base}:{s['index']}]aresample=48000:async=1:first_pts=0"

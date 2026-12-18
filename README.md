@@ -1,4 +1,8 @@
-# Compilation Maker 0.9 • Windows x64
+# Compilation Maker 0.10 • Windows x64
+
+Export > Enhancement is independent of the encoding preset. Off keeps the previous defaults. Fast reduces noise and block edges, sharpens lightly and uses Lanczos on sources with a short side below 1080 pixels. It needs no AI frame files. Restore and Fast never apply the cleanup twice. Balanced uses Real-ESRGAN AnimeVideo v3 2× only for sources below 1080p that fit inside the output at native size with room to enlarge. This animation model may smooth live footage. Ultra keeps x4plus for sources below the output height. Both AI options use Vulkan and temporary PNG files. Try Fast first for live footage.
+
+Optional Face swap requires a separate trusted local installation of https://github.com/facefusion/facefusion supporting headless-run. Enable Face swap in Export, select facefusion.py, python.exe from its working environment and a source photo. The external program can download models. Only use with everyone's consent. It selects the largest face per frame and can switch identities, so use single-person footage only. Review the separate -faceswap.mp4 file before sharing. The normal export is saved first and survives a failed swap. FaceFusion and its models are not bundled. Follow the upstream terms.
 
 In Export, enable **Restore old clips (≤720p)** for noisy or blocky footage. This optional filter reduces block edges and noise, then sharpens gently before resizing or Real-ESRGAN. It skips sources whose shorter side exceeds 720 pixels. It forces re-encoding, leaves the preview and original files untouched and cannot recover missing detail.
 
