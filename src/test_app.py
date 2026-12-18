@@ -489,11 +489,24 @@ class Tests(unittest.TestCase):
         self.assertTrue(wait(w.player.isPlaying))
         QTest.mouseClick(w.video, app.Qt.LeftButton)
         self.assertFalse(w.player.isPlaying())
+
+        # Position changes are synchronous, decoding is not. Verify each
+        # actual video frame before requesting the next seek on Windows.
+        def decoded(ms):
+            frame = w.video.videoSink().videoFrame()
+            return frame.isValid() and frame.startTime() <= ms * 1000 <= frame.endTime()
+
         w.player.setPosition(400)
+        self.assertTrue(wait(lambda: decoded(400)))
+        QTest.qWait(80)
         QTest.keyClick(w, app.Qt.Key_Right)
         self.assertEqual(w.player.position(), 440)
+        self.assertTrue(wait(lambda: decoded(440)))
+        QTest.qWait(80)
         QTest.keyClick(w, app.Qt.Key_Left)
         self.assertEqual(w.player.position(), 400)
+        self.assertTrue(wait(lambda: decoded(400)))
+        QTest.qWait(80)
         QTest.mouseClick(w.quick, app.Qt.LeftButton)
         w.player.setPosition(1200)
         QTest.mouseClick(w.quick, app.Qt.LeftButton)
