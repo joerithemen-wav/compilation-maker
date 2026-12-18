@@ -527,7 +527,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.10")
+        self.setWindowTitle("Compilation Maker 0.11")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.analysis_stop = threading.Event()
@@ -2329,7 +2329,7 @@ class Window(QWidget):
             ("crop", "Smart crop • follow motion (16:9)"),
             ("rife", "RIFE • smooth slow clips (Vulkan)"),
             ("restore", "Restore old clips (≤720p)"),
-            ("swap", "Face swap • separate copy (external FaceFusion)"),
+            ("swap", "Face swap • select photo after OK (CPU)"),
             ("sync", "Beat Sync • replace audio with music"),
         ]:
             checks[k] = QCheckBox(label)
@@ -2415,25 +2415,18 @@ class Window(QWidget):
             if (
                 QMessageBox.question(
                     self,
-                    "FaceFusion • external installation required",
-                    "Use only with consent from everyone involved. FaceFusion processes the largest face in each frame, which can change between people. Use single-person clips only.\n\nSelect a trusted FaceFusion installation, its Python interpreter and a source photo. Models may download on first use. Continue?",
+                    "Face swap • separate MP4",
+                    "Use only with consent from everyone involved. FaceFusion processes the largest face in each frame, which can change between people. Use single-person clips only.\n\nFaceFusion and models download automatically on first use. Processing runs locally on CPU and can take a long time. See docs.facefusion.io/introduction/licenses. Continue?",
                 )
                 != QMessageBox.Yes
             ):
                 return
-            files = []
-            for title, mask in [
-                ("Select FaceFusion script", "facefusion.py"),
-                ("Select Python from your FaceFusion environment", "python.exe"),
-                ("Select source photo", "*.png *.jpg *.jpeg"),
-            ]:
-                selected = QFileDialog.getOpenFileName(
-                    self, title, "", f"File ({mask})"
-                )[0]
-                if not selected:
-                    return
-                files.append(selected)
-            options["swap"] = files
+            photo = QFileDialog.getOpenFileName(
+                self, "Select source photo", "", "Photo (*.png *.jpg *.jpeg)"
+            )[0]
+            if not photo:
+                return
+            options["swap"] = photo
         self.job = Export(clips, path, options, self.events.progress.emit)
         self.dialog = QProgressDialog("Checking sources…", "Cancel", 0, 100, self)
         self.dialog.setWindowTitle("Export")

@@ -53,22 +53,149 @@ def ai_mode(options, video):
     return None
 
 
+FUSION_URL = "https://codeload.github.com/facefusion/facefusion/zip/refs/tags/3.3.2"
+FUSION_SHA = "13f22b254b69f859b4c7837009295b07bc6a6568966531c6b3abf28ff59e1bcb"
+
+
+def fusion_download(directory, urls):
+    """Use bounded HTTPS transfers even when the host omits Content-Length."""
+    from urllib.parse import urlparse
+
+    folder = Path(directory)
+    folder.mkdir(exist_ok=True, parents=True)
+    for url in urls:
+        name = Path(urlparse(url).path).name
+        print("Downloading " + name, flush=True)
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            path = Path(temp) / name
+            subprocess.run(
+                [
+                    "curl",
+                    "-q",
+                    "--proto",
+                    "=https",
+                    "-fsSL",
+                    "--retry",
+                    "2",
+                    "--connect-timeout",
+                    "20",
+                    "--max-time",
+                    "1800",
+                    "-o",
+                    str(path),
+                    url,
+                ],
+                check=True,
+            )
+            path.replace(folder / name)
+
+
+def fusion_main():
+    os.environ["OMP_NUM_THREADS"] = "1"
+    from facefusion import core, download
+
+    download.conditional_download = fusion_download
+    core.cli()
+
+
+def fusion_setup(job, base=ROOT):
+    import hashlib, zipfile, sys
+
+    home = base / "data" / "facefusion-3.3.2"
+    python = (
+        base / "runtime" / "python.exe" if os.name == "nt" else Path(sys.executable)
+    )
+    if not python.is_file():
+        raise ValueError("Extract the entire portable ZIP including runtime.")
+    if not (home / "facefusion.py").is_file():
+        job.report(99, "Face swap • downloading FaceFusion from GitHub…")
+        home.parent.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=home.parent) as temp:
+            archive = Path(temp) / "source.zip"
+            curl = (
+                str(Path(os.environ["SystemRoot"]) / "System32" / "curl.exe")
+                if os.name == "nt"
+                else "curl"
+            )
+            job.check()
+            with subprocess.Popen(
+                [
+                    curl,
+                    "-q",
+                    "-fsSL",
+                    "--max-time",
+                    "120",
+                    "--retry",
+                    "2",
+                    FUSION_URL,
+                    "-o",
+                    str(archive),
+                ],
+                creationflags=FLAGS,
+            ) as p:
+                job.process = p
+                try:
+                    if job.stop.is_set():
+                        p.kill()
+                    rc = p.wait()
+                finally:
+                    job.process = None
+            job.check()
+            if rc or hashlib.sha256(archive.read_bytes()).hexdigest() != FUSION_SHA:
+                raise ValueError(
+                    "Cannot download or verify FaceFusion. Check your internet connection and retry."
+                )
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(temp)
+            source = Path(temp) / home.name
+            curl_builder = source / "facefusion" / "curl_builder.py"
+            curl_builder.write_text(
+                curl_builder.read_text(encoding="utf8").replace("'--insecure', ", ""),
+                encoding="utf8",
+            )
+            source.rename(home)
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(base), str(python.parent), env.get("PATH", "")])
+    env["PYTHONIOENCODING"] = "utf-8"
+    # The embedded interpreter ignores PYTHONPATH. Keep third-party imports isolated.
+    code = "import sys; sys.path[:0]=[sys.argv.pop(1) for _ in range(3)]; from effects import fusion_main; fusion_main()"
+    return (
+        [
+            str(python),
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            code,
+            str(base / "src"),
+            str(home),
+            str(base / "fusion_libs"),
+            "headless-run",
+        ],
+        home,
+        env,
+    )
+
+
 def swap_copy(job):
     from engine import probe
 
-    script, python, photo = map(Path, job.o["swap"])
+    photo = Path(job.o["swap"]).resolve()
     target = job.target.resolve()
     dest = target.with_name(target.stem + "-faceswap.mp4")
     if dest.exists():
         raise ValueError(f"Already exists: {dest}")
     job.check()
-    job.report(99, "FaceFusion • creating separate copy…")
+    command, home, env = fusion_setup(job)
+    job.report(99, "Face swap • preparing models and processing on CPU…")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         output = Path(tmp) / "swap.mp4"
         args = [
-            str(python),
-            str(script),
-            "headless-run",
+            *command,
+            "--execution-providers",
+            "cpu",
+            "--output-video-encoder",
+            "libx264",
             "-s",
             str(photo),
             "-t",
@@ -86,20 +213,11 @@ def swap_copy(job):
             "--jobs-path",
             str(Path(tmp) / "jobs"),
         ]
-        env = os.environ.copy()
-        env["PATH"] = os.pathsep.join(
-            [
-                str(python.parent),
-                str(python.parent / "Library" / "bin"),
-                str(ROOT),
-                env.get("PATH", ""),
-            ]
-        )
         with (
             tempfile.TemporaryFile() as logs,
             subprocess.Popen(
                 args,
-                cwd=script.parent,
+                cwd=home,
                 env=env,
                 stdout=logs,
                 stderr=logs,
@@ -117,7 +235,7 @@ def swap_copy(job):
             if code or not output.is_file():
                 logs.seek(max(0, logs.tell() - 500))
                 raise ValueError(
-                    "Check your FaceFusion installation and models. "
+                    "FaceFusion stopped. Check internet access for model downloads and use a clear single face. "
                     + logs.read().decode(errors="replace")
                 )
         _, audio, duration = probe(target)

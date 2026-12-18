@@ -99,3 +99,26 @@ for url, digest in [
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(z.read(name))
+
+# Libraries used only by the optional headless FaceFusion process.
+subprocess.run(
+    [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--only-binary=:all:",
+        "--no-deps",
+        "--no-compile",
+        "--target",
+        str(out / "fusion_libs"),
+        "onnx==1.17.0",
+        "protobuf==5.29.6",
+        "opencv-python==4.11.0.86",
+        "psutil==7.0.0",
+        "tqdm==4.67.1",
+        "scipy==1.15.2",
+        "colorama==0.4.6",
+    ],
+    check=True,
+)

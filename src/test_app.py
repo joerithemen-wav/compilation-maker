@@ -113,6 +113,21 @@ class Tests(unittest.TestCase):
         opts.update(upscale="ultra")
         self.assertEqual(ai_mode(opts, dict(width=1920, height=1080)), "ultra")
 
+    def test_fusion_runtime(self):
+        from unittest.mock import patch
+        import effects
+
+        if not (os.environ.get("GITHUB_ACTIONS") or os.environ.get("CM_TEST_FUSION")):
+            self.skipTest("Set CM_TEST_FUSION=1 to download and check FaceFusion")
+        job = Export([], self.dir / "test.mp4", {}, lambda *_: None)
+        args, home, env = effects.fusion_setup(job)
+        result = subprocess.run(
+            args + ["--help"], cwd=home, env=env, capture_output=True, timeout=90
+        )
+        self.assertIn(b"--face-swapper-model", result.stdout, result.stderr[-1400:])
+        with patch("effects.subprocess.Popen", side_effect=AssertionError):
+            self.assertEqual(effects.fusion_setup(job)[0], args)
+
     def test_swap_copy(self):
         import effects, shutil
         from unittest.mock import patch
@@ -123,7 +138,7 @@ class Tests(unittest.TestCase):
         job = Export(
             [],
             target,
-            dict(swap=["facefusion.py", "python.exe", "photo.jpg"]),
+            dict(swap="photo.jpg"),
             lambda *_: None,
         )
         real = subprocess.Popen
@@ -135,14 +150,26 @@ class Tests(unittest.TestCase):
             shutil.copyfile(args[args.index("-t") + 1], args[args.index("-o") + 1])
             return real([tool("ffmpeg"), "-version"], stdout=subprocess.DEVNULL)
 
-        with patch("effects.subprocess.Popen", side_effect=fake):
+        with (
+            patch(
+                "effects.fusion_setup",
+                return_value=(
+                    ["python.exe", "facefusion.py", "headless-run"],
+                    self.dir,
+                    os.environ,
+                ),
+            ),
+            patch("effects.subprocess.Popen", side_effect=fake),
+        ):
             copy = effects.swap_copy(job)
             self.assertEqual(copy.read_bytes(), original)
             with self.assertRaises(ValueError):
                 effects.swap_copy(job)
             copy.unlink()
-        job.o["swap"][1] = str(self.dir / "missing.exe")
-        with self.assertRaises(OSError):
+        with (
+            patch("effects.fusion_setup", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
             effects.swap_copy(job)
         self.assertEqual(target.read_bytes(), original)
 
@@ -217,7 +244,13 @@ class Tests(unittest.TestCase):
         w.auto_ab.setChecked(True)
         w.center.setChecked(True)
         w.seconds.setValue(1)
+        w.player.play()
+        self.assertTrue(wait(lambda: w.video.videoSink().videoFrame().isValid()))
+        w.player.pause()
         w.player.setPosition(1500)
+        self.assertTrue(
+            wait(lambda: w.video.videoSink().videoFrame().startTime() >= 1440000)
+        )
         w.quick.click()
         w.add(False)
         w.mark("a", 500)
