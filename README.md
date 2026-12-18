@@ -1,4 +1,6 @@
-# Compilation Maker 0.8 • Windows x64
+# Compilation Maker 0.9 • Windows x64
+
+In Export, enable **Restore old clips (≤720p)** for noisy or blocky footage. This optional filter reduces block edges and noise, then sharpens gently before resizing or Real-ESRGAN. It skips sources whose shorter side exceeds 720 pixels. It forces re-encoding, leaves the preview and original files untouched and cannot recover missing detail.
 
 Extract the full ZIP to a writable folder and double-click CompilationMaker.exe. Keep ai, models, runtime and src together. The core application works offline. The optional detector requires a one-time download. Save a .cmaker project before moving from an older version, then open it here.
 

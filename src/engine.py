@@ -183,7 +183,7 @@ class Export:
             self.publish(self.out)
 
     def copy_possible(self):
-        if any(self.o.get(k) for k in ("crop", "rife", "upscale", "music")):
+        if any(self.o.get(k) for k in ("crop", "rife", "upscale", "restore", "music")):
             return False
         if any(getattr(c, "rate", 1) != 1 for c in self.clips):
             return False
@@ -271,6 +271,12 @@ class Export:
                 input_count += 1
                 start = a / 1000 + skip * rate / fps
                 crop = crop_filter(self, path, start, d * rate, w, h)
+                if o.get("restore") and min(v["width"], v["height"]) <= 720:
+                    # Clean the original block grid before crop, AI processing or scaling.
+                    crop = (
+                        "deblock=filter=weak:block=8:alpha=0.07:beta=0.045:gamma=0.045:delta=0.045,"
+                        "hqdn3d=3:2:4:3,unsharp=5:5:0.25:5:5:0," + crop
+                    )
                 vin = f"{base}:{v['index']}"
                 scale_time = rate
                 if (o.get("rife") and rate < 1) or (

@@ -527,7 +527,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.8")
+        self.setWindowTitle("Compilation Maker 0.9")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.analysis_stop = threading.Event()
@@ -2327,11 +2327,16 @@ class Window(QWidget):
         for k, label in [
             ("crop", "Smart crop • follow motion (16:9)"),
             ("rife", "RIFE • smooth slow clips (Vulkan)"),
+            ("restore", "Restore old clips (≤720p)"),
             ("upscale", "Real-ESRGAN • upscale small sources (Vulkan)"),
             ("sync", "Beat Sync • replace audio with music"),
         ]:
             checks[k] = QCheckBox(label)
             f.addRow(checks[k])
+        checks["restore"].setToolTip(
+            "Reduce compression blocks and noise, then lightly sharpen before scaling. "
+            "Applies to sources with a short side of 720 pixels or less. Requires re-encoding."
+        )
         checks["sync"].toggled.connect(
             lambda on: transition.setCurrentIndex(0) if on else None
         )

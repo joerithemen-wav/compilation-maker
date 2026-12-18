@@ -88,6 +88,57 @@ class Tests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_restore(self):
+        import numpy as np
+
+        src = str(self.dir / "blocks.mkv")
+        x = np.arange(320)
+        base = 70 + 120 * (x >= 160) + 6 * ((x // 8) % 2)
+        pixels = base + np.random.default_rng(42).normal(0, 3, (30, 180, 320))
+        ff = [tool("ffmpeg"), "-loglevel", "error"]
+        subprocess.run(
+            ff
+            + [
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-s",
+                "320x180",
+                "-r",
+                "30",
+                "-i",
+                "-",
+                "-c:v",
+                "ffv1",
+                src,
+            ],
+            input=pixels.astype("uint8").tobytes(),
+            check=True,
+        )
+
+        def measure(enabled):
+            out = self.dir / f"clean{enabled}.mp4"
+            opts = dict(
+                self.opts, gpu=False, normalize=False, fade=False, restore=enabled
+            )
+            Export([[src, 0, 1000]], out, opts, lambda *_: None).export()
+            raw = subprocess.check_output(
+                ff + ["-i", str(out), "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+            )
+            y = np.frombuffer(raw, np.uint8).reshape(30, 180, 320).astype(float)
+            diff = np.diff(y, axis=2)
+            return (
+                y[:, :, :152].std(),
+                abs(diff[:, :, 7:151:8]).mean(),
+                diff[:, :, 159].mean(),
+            )
+
+        before, after = measure(False), measure(True)
+        self.assertLess(after[0], before[0])
+        self.assertLess(after[1], before[1])
+        self.assertGreater(after[2], before[2] * 0.9)
+
     def test_smart(self):
         clips = [[k, i, i + 1] for i, k in enumerate("AAABBCC")]
         result = app.smart_order(clips)
