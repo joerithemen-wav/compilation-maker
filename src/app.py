@@ -527,7 +527,7 @@ class Strip(QWidget):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Compilation Maker 0.12")
+        self.setWindowTitle("Compilation Maker 0.13")
         self.resize(1280, 790)
         self.setAcceptDrops(True)
         self.analysis_stop = threading.Event()
@@ -2329,7 +2329,7 @@ class Window(QWidget):
             ("crop", "Smart crop • follow motion (16:9)"),
             ("rife", "RIFE • smooth slow clips (Vulkan)"),
             ("restore", "Restore old clips (≤720p)"),
-            ("swap", "Face swap • automatic NVIDIA CUDA / CPU"),
+            ("swap", "Face swap • FaceFusion 3.7.1 (CUDA / CPU)"),
             ("sync", "Beat Sync • replace audio with music"),
         ]:
             checks[k] = QCheckBox(label)
@@ -2416,7 +2416,7 @@ class Window(QWidget):
                 QMessageBox.question(
                     self,
                     "Face swap • separate MP4",
-                    "Use only with consent from everyone involved. FaceFusion processes the largest face in each frame, which can change between people. Use single-person clips only.\n\nFaceFusion and models download automatically on first use. On compatible NVIDIA PCs, CUDA libraries download automatically (1.73 GB extra). Processing runs locally with CPU fallback. See docs.facefusion.io/introduction/licenses. Continue?",
+                    "Use only with consent from everyone involved. FaceFusion processes the largest face in each frame, which can change between people. Use single-person clips only.\n\nFaceFusion 3.7.1 and models download automatically on first use. On compatible NVIDIA PCs, CUDA libraries download automatically (1.73 GB extra). Processing runs locally with CPU fallback. See docs.facefusion.io/introduction/licenses. Continue?",
                 )
                 != QMessageBox.Yes
             ):

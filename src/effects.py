@@ -54,8 +54,8 @@ def ai_mode(options, video):
     return None
 
 
-FUSION_URL = "https://codeload.github.com/facefusion/facefusion/zip/refs/tags/3.3.2"
-FUSION_SHA = "13f22b254b69f859b4c7837009295b07bc6a6568966531c6b3abf28ff59e1bcb"
+FUSION_URL = "https://codeload.github.com/facefusion/facefusion/zip/refs/tags/3.7.1"
+FUSION_SHA = "c4661cabe93f6e93ce432786da66815aa0355952b51089173ce972e0a3f027fc"
 
 
 def fusion_download(directory, urls):
@@ -69,6 +69,20 @@ def fusion_download(directory, urls):
         print("Downloading " + name, flush=True)
         with tempfile.TemporaryDirectory(dir=folder) as temp:
             path = Path(temp) / name
+            # Reuse only model weights that match a freshly downloaded 3.7.1 hash.
+            previous = ROOT / "data" / "facefusion-3.3.2" / ".assets" / "models" / name
+            if name.endswith(".onnx") and previous.is_file():
+                from facefusion.hash_helper import validate_hash
+
+                runtime.status(0, "Checking cached model • " + name)
+                shutil.copyfile(previous, path)
+                shutil.copyfile(
+                    (folder / name).with_suffix(".hash"), path.with_suffix(".hash")
+                )
+                if validate_hash(str(path)):
+                    path.replace(folder / name)
+                    continue
+                path.unlink()
             runtime.fetch(path, url, name)
             path.replace(folder / name)
 
@@ -79,7 +93,12 @@ def fusion_main():
         runtime.configure()
     except Exception as e:
         raise RuntimeError("CUDA provider initialization failed") from e
-    from facefusion import core, download
+    from facefusion import core, download, metadata
+
+    if metadata.get("version") != "3.7.1" or not core.common_pre_check():
+        raise RuntimeError(
+            "Invalid FaceFusion 3.7.1 files. Rename data/facefusion-3.7.1 and retry."
+        )
 
     runtime.watch()
 
@@ -90,7 +109,7 @@ def fusion_main():
 def fusion_setup(job, base=ROOT):
     import hashlib, zipfile, sys
 
-    home = base / "data" / "facefusion-3.3.2"
+    home = base / "data" / "facefusion-3.7.1"
     python = (
         base / "runtime" / "python.exe" if os.name == "nt" else Path(sys.executable)
     )
@@ -109,11 +128,6 @@ def fusion_setup(job, base=ROOT):
             with zipfile.ZipFile(archive) as z:
                 z.extractall(temp)
             source = Path(temp) / home.name
-            curl_builder = source / "facefusion" / "curl_builder.py"
-            curl_builder.write_text(
-                curl_builder.read_text(encoding="utf8").replace("'--insecure', ", ""),
-                encoding="utf8",
-            )
             source.rename(home)
     env = os.environ.copy()
     env["PATH"] = os.pathsep.join([str(base), str(python.parent), env.get("PATH", "")])
@@ -235,6 +249,7 @@ def swap_attempt(job, command, home, env, cache, backend, photo, target, dest):
                         x in tail.lower()
                         for x in [
                             "cudaerror",
+                            "cm_session_failed",
                             "cuda failure",
                             "cuda provider",
                             "cudnn",

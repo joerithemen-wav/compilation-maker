@@ -232,7 +232,7 @@ handles = []
 
 def watch():
     from facefusion import inference_manager
-    from facefusion.processors import core
+    from facefusion.workflows import image_to_video as core
     from facefusion import content_analyser, core as pipeline
 
     process = pipeline.conditional_process
@@ -244,23 +244,27 @@ def watch():
         return code
 
     pipeline.conditional_process = report_result
-    original = inference_manager.create_inference_session
+    original = inference_manager.InferenceSession
 
-    def create(path, device_id, providers):
+    def create(path, providers):
+        cuda = any(
+            (item[0] if isinstance(item, tuple) else item) == "CUDAExecutionProvider"
+            for item in providers
+        )
         try:
-            session = original(path, device_id, providers)
-        except Exception as error:
-            if "cuda" in providers:
-                raise RuntimeError("CUDA provider session failed") from error
+            session = original(path, providers=providers)
+            if cuda:
+                if "CUDAExecutionProvider" not in session.get_providers():
+                    raise RuntimeError("CUDA initialization failed")
+                session.disable_fallback()
+                status(0, "CUDA session active • " + Path(path).name)
+            return session
+        except Exception:
+            if cuda:
+                print("CM_SESSION_FAILED", flush=True)
             raise
-        if "cuda" in providers:
-            if "CUDAExecutionProvider" not in session.get_providers():
-                raise RuntimeError("CUDA provider initialization failed")
-            session.disable_fallback()
-            status(0, "CUDA session active • " + Path(path).name)
-        return session
 
-    inference_manager.create_inference_session = create
+    inference_manager.InferenceSession = create
 
     class Frames(core.tqdm):
         phase = "Face swap"

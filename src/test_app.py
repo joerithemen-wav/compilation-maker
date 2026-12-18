@@ -121,10 +121,36 @@ class Tests(unittest.TestCase):
             self.skipTest("Set CM_TEST_FUSION=1 to download and check FaceFusion")
         job = Export([], self.dir / "test.mp4", {}, lambda *_: None)
         args, home, env = effects.fusion_setup(job)
+        self.assertEqual(home.name, "facefusion-3.7.1")
+        self.assertTrue((home / "facefusion" / "translator.py").is_file())
         result = subprocess.run(
             args + ["--help"], cwd=home, env=env, capture_output=True, timeout=90
         )
         self.assertIn(b"--face-swapper-model", result.stdout, result.stderr[-1400:])
+        # Exercise the 3.7.1 session API on the embedded runtime with a tiny local model.
+        script = """
+import sys, tempfile
+from pathlib import Path
+sys.path[:0]=[sys.argv.pop(1) for _ in range(3)]
+from facefusion import core, inference_manager, metadata
+from facefusion.workflows import image_to_video
+import fusion_runtime, numpy as np, onnx
+from onnx import helper as h
+assert metadata.get('version')=='3.7.1' and core.common_pre_check()
+fusion_runtime.watch()
+assert image_to_video.tqdm.phase=='Face swap'
+v=lambda name:h.make_tensor_value_info(name,onnx.TensorProto.FLOAT,[1])
+g=h.make_graph([h.make_node('Identity',['x'],['y'])],'check',[v('x')],[v('y')])
+with tempfile.TemporaryDirectory() as tmp:
+    path=str(Path(tmp)/'smoke.onnx')
+    onnx.save(h.make_model(g,ir_version=8,opset_imports=[h.make_opsetid('',13)]),path)
+    session=inference_manager.create_inference_session(path,['CPUExecutionProvider'])
+    assert session.run(None,{'x':np.array([3],dtype=np.float32)})[0][0]==3
+"""
+        cmd = args.copy()
+        cmd[cmd.index("-c") + 1] = script
+        check = subprocess.run(cmd, cwd=home, env=env, capture_output=True, timeout=90)
+        self.assertEqual(check.returncode, 0, check.stderr[-1400:])
         with patch("effects.subprocess.Popen", side_effect=AssertionError):
             self.assertEqual(effects.fusion_setup(job)[0], args)
 
